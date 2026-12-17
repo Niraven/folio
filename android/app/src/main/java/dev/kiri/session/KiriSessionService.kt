@@ -331,6 +331,7 @@ class KiriSessionService : Service() {
     }
 
     private var attempt = 0
+    private var pendingSocket: Socket? = null
     @Volatile private var link: Link? = null
     private val udpSocket get() = link?.udp
     private val seqCounter = AtomicInteger(0)
@@ -416,6 +417,7 @@ class KiriSessionService : Service() {
      */
     @Synchronized
     fun connect(host: String) {
+        val address = tailscaleIpv4(host) ?: return
         disconnect()
         val id = attempt
         _telemetry.update { it.copy(connecting = true, hostAddress = host) }
@@ -424,10 +426,14 @@ class KiriSessionService : Service() {
             var media: DatagramSocket? = null
             try {
                 val tcp = Socket().also { socket = it }
+                synchronized(this@KiriSessionService) {
+                    if (id != attempt) return@launch
+                    pendingSocket = tcp
+                }
                 tcp.tcpNoDelay = true
                 // A black-holed link never reports EOF. Use the normal teardown/retry path.
                 tcp.soTimeout = 3_000
-                tcp.connect(InetSocketAddress(host, KiriWire.CONTROL_PORT), 3_000)
+                tcp.connect(InetSocketAddress(address, KiriWire.CONTROL_PORT), 3_000)
                 val udp = DatagramSocket().also { media = it }
                 // An IDR can arrive as hundreds of back-to-back 1360-byte slices.
                 udp.receiveBufferSize = 4 * 1024 * 1024
@@ -437,6 +443,7 @@ class KiriSessionService : Service() {
                 synchronized(this@KiriSessionService) {
                     if (id != attempt) return@launch
                     link = current
+                    pendingSocket = null
                     startup.connect()
                     _telemetry.update { it.copy(connectionId = id, connected = true, connecting = false) }
                     bindDecoder()
@@ -1031,6 +1038,8 @@ class KiriSessionService : Service() {
     @Synchronized
     fun disconnect() {
         attempt++
+        runCatching { pendingSocket?.close() }
+        pendingSocket = null
         val previous = link
         disableSystemAudio()
         link = null

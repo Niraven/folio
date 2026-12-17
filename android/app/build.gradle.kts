@@ -4,12 +4,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val macIp = providers.gradleProperty("folioMacIp").orNull.orEmpty()
-val octets = macIp.split('.')
-require(octets.size == 4 && octets.all {
+val macIp = providers.gradleProperty("folioMacIp").orNull
+val octets = macIp?.split('.').orEmpty()
+require(macIp == null || (octets.size == 4 && octets.all {
     val value = it.toIntOrNull()
     value != null && value in 0..255 && it == value.toString()
-} && octets[0] == "100" && octets[1].toInt() in 64..127) {
+} && octets[0] == "100" && octets[1].toInt() in 64..127)) {
     "Set -PfolioMacIp=<Mac Tailscale IPv4> in 100.64.0.0/10"
 }
 
@@ -19,11 +19,11 @@ android {
 
     defaultConfig {
         applicationId = "dev.folio.android"
-        buildConfigField("String", "MAC_IP", "\"$macIp\"")
+        buildConfigField("String", "MAC_IP", "\"${macIp.orEmpty()}\"")
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -60,6 +60,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.window:window:1.3.0")
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // The scanner brings in Fragment 1.0.0, which predates Activity Result permissions.
+    implementation("androidx.fragment:fragment:1.8.5")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")

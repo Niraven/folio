@@ -15,7 +15,7 @@ final class KiriHostCoordinator {
     private let pipeline = CaptureEncodePipeline()
     private let input = InputInjector()
     private let windows = WindowController()
-    private let transport = TransportServer()
+    private let transport: TransportServer
     private var menuBar: MenuBarController?
     private var currentLayoutRev: UInt32 = 1
     private var clientRevision: UInt32?
@@ -29,6 +29,10 @@ final class KiriHostCoordinator {
     // Drop unauthorized frames on the transport queue, even while the prompt occupies main.
     private nonisolated let screenAuthorized = Atomic(false)
     private nonisolated var isAuthorized: Bool { screenAuthorized.load(ordering: .acquiring) }
+
+    init(transport: TransportServer) {
+        self.transport = transport
+    }
 
     func run() {
         let app = NSApplication.shared
@@ -294,5 +298,16 @@ final class KiriHostCoordinator {
     }
 }
 
-let coordinator = KiriHostCoordinator()
-coordinator.run()
+@MainActor
+private func launchFolio() {
+    if CommandLine.arguments.dropFirst().contains("--self-test") {
+        pairingSelfTest()
+        return
+    }
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(.accessory)
+    guard let phone = PhonePairing.approvedPhone(macIP: macTailscaleHint()) else { return }
+    KiriHostCoordinator(transport: TransportServer(peer: phone)).run()
+}
+
+launchFolio()

@@ -31,8 +31,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,11 +50,14 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -63,21 +69,32 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.window.layout.WindowInfoTracker
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.kiri.posture.PostureEngine
 import dev.kiri.posture.PostureGeometry
 import dev.kiri.protocol.*
 import dev.kiri.session.KiriSessionService
 import dev.kiri.session.ReconnectWindow
 import dev.kiri.session.SessionTelemetry
+import dev.kiri.session.initialPairingHost
+import dev.kiri.session.pairingRetryHost
+import dev.kiri.session.phoneTailscaleHint
+import dev.kiri.session.tailscaleIpv4
 import dev.kiri.ui.*
 import dev.kiri.video.Panes
 import dev.kiri.video.VideoSize
 import dev.kiri.video.panes
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
@@ -102,8 +119,13 @@ class MainActivity : ComponentActivity() {
      */
     private val reconnectWindow = ReconnectWindow()
     private var reconnectJob: Job? = null
-    /** Cleared when the user takes over (cancel); re-armed only by an explicit connect. */
-    private var autoReconnect = true
+    private val pairingPrefs by lazy { getSharedPreferences("pairing", MODE_PRIVATE) }
+    private var hostDraft by mutableStateOf("")
+    private var phoneHint by mutableStateOf<String?>(null)
+    private var scanMessage by mutableStateOf<String?>(null)
+    private var scanning by mutableStateOf(false)
+    /** Only an explicit Connect or an already active session can arm retries. */
+    private var activeHost by mutableStateOf<String?>(null)
     /** Bumped by every user action that has to invalidate a retry already sitting in the ladder. */
     private var retryGeneration = 0
     /** True while the service reports a live session; losing it is what opens a retry window. */
@@ -213,12 +235,16 @@ class MainActivity : ComponentActivity() {
     private fun nowMs(): Long = SystemClock.elapsedRealtime()
 
     /**
-     * Send one connect attempt (launch, manual retry, or the panel's Connect) and arm a fresh
+     * Send one explicit connect attempt and arm a fresh
      * bounded retry budget behind it. The attempt itself is immediate; only retries wait.
      */
     private fun startSession(svc: KiriSessionService, host: String) {
+        if (tailscaleIpv4(host) == null || host != hostDraft) return
         stopRetryLoop()
         retryGeneration++
+        wasConnected = false
+        activeHost = host
+        pairingPrefs.edit().putString("mac_host", host).apply()
         reconnectWindow.open(nowMs())
         reconnecting = false
         svc.connect(host)
@@ -254,20 +280,19 @@ class MainActivity : ComponentActivity() {
             reconnectWindow.open(nowMs())
         }
         publishReconnecting(state)
-        if (state.connecting || !autoReconnect) return
+        if (state.connecting) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-        scheduleRetry(svc, state.hostAddress.ifBlank { BuildConfig.MAC_IP })
+        pairingRetryHost(activeHost, hostDraft)?.let { scheduleRetry(svc, it) }
     }
 
     /** Panel state: inside a bounded window, and not the first attempt of a session. */
     private fun publishReconnecting(state: SessionTelemetry) {
-        reconnecting = autoReconnect && reconnectWindow.isOpen && !state.connected &&
+        reconnecting = activeHost != null && reconnectWindow.isOpen && !state.connected &&
             !(state.connecting && reconnectWindow.attempts == 0)
     }
 
     /** Walk the retry ladder inside [reconnectWindow], one settled attempt at a time. */
     private fun scheduleRetry(svc: KiriSessionService, host: String) {
-        if (host.isBlank() || !autoReconnect) return
         if (reconnectJob?.isActive == true) return
         if (reconnectWindow.delayMs(nowMs()) == null) {
             // Budget spent (or the deadline already passed): stay down until the user connects.
@@ -283,7 +308,7 @@ class MainActivity : ComponentActivity() {
                     if (waitMs > 0) delay(waitMs)
                     val live = svc.telemetry.value
                     // Anything the user or the service did meanwhile cancels this retry.
-                    if (session !== svc || !autoReconnect || generation != retryGeneration ||
+                    if (session !== svc || pairingRetryHost(activeHost, hostDraft) != host || generation != retryGeneration ||
                         !reconnectWindow.isOpen || live.connected || live.connecting ||
                         (live.hostAddress.isNotBlank() && live.hostAddress != host)) break
                     if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
@@ -296,8 +321,8 @@ class MainActivity : ComponentActivity() {
                 }
             } finally {
                 // A window that can no longer fund an attempt is finished for good.
-                if (reconnectWindow.isOpen && reconnectWindow.delayMs(nowMs()) == null) reconnectWindow.close()
                 if (reconnectJob === coroutineContext[Job]) {
+                    if (reconnectWindow.isOpen && reconnectWindow.delayMs(nowMs()) == null) reconnectWindow.close()
                     reconnectJob = null
                     publishReconnecting(telemetry)
                 }
@@ -318,7 +343,7 @@ class MainActivity : ComponentActivity() {
      * themselves. The window closes first so a retry already sitting in the ladder can't slip out.
      */
     private fun stopAutoReconnect() {
-        autoReconnect = false
+        activeHost = null
         retryGeneration++
         wasConnected = false
         reconnectWindow.close()
@@ -327,10 +352,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * The one explicit disconnect path ("Disconnect", which the parent UI exposes as the connect
-     * panel's Cancel). The parent owns the UI result — it renders the connect panel — so this only
-     * does the machine work: stop the budget for good, mute, drop the wire. The service's
-     * `disconnect()` is idempotent and supersedes an attempt that is still connecting.
+     * Stop retries before dropping the wire. The service also closes a pending socket.
      */
     private fun disconnectSession() {
         stopAutoReconnect()
@@ -338,6 +360,53 @@ class MainActivity : ComponentActivity() {
         val svc = session ?: return
         svc.stopMicCapture() // mute first: no captured audio outlives the session
         svc.disconnect()
+    }
+
+    private fun editHost(host: String) {
+        if (host != hostDraft) {
+            if (activeHost != null) disconnectSession()
+            hostDraft = host
+        }
+        scanMessage = null
+    }
+
+    private fun forgetHost() {
+        disconnectSession()
+        hostDraft = ""
+        scanMessage = null
+        // An empty saved value suppresses the private build preset too.
+        pairingPrefs.edit().putString("mac_host", "").apply()
+    }
+
+    private fun scanHost() {
+        if (scanning) return
+        if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS) {
+            scanMessage = "QR scanning needs Google Play Services. Type or paste the Mac address instead."
+            return
+        }
+        disconnectSession()
+        val generation = retryGeneration
+        scanning = true
+        scanMessage = null
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { code ->
+                if (!isDestroyed && generation == retryGeneration) {
+                    val value = code.rawValue
+                    if (value != null && tailscaleIpv4(value) != null) {
+                        editHost(value)
+                        scanMessage = "Address filled. Verify it in Tailscale before connecting."
+                    } else {
+                        scanMessage = "Invalid QR. Scan the Folio code containing only the Mac’s Tailscale IPv4."
+                    }
+                }
+            }
+            .addOnFailureListener {
+                if (!isDestroyed && generation == retryGeneration) {
+                    scanMessage = "QR scanning is unavailable. Type or paste the Mac address instead."
+                }
+            }
+            .addOnCompleteListener { if (!isDestroyed) scanning = false }
     }
 
     private val serviceConn = object : ServiceConnection {
@@ -350,12 +419,13 @@ class MainActivity : ComponentActivity() {
             viewport?.let(svc::measureViewport)
             surface?.let(svc::attachSurface)
             collector?.cancel()
-            collector = lifecycleScope.launch { svc.telemetry.collect { onSessionState(svc, it) } }
-            // The service outlives the activity: adopt its state, and only open a session when it
-            // has none. A live session is adopted so its loss still opens a retry window.
             val live = svc.telemetry.value
-            wasConnected = live.connected
-            if (autoReconnect && !live.connected && !live.connecting) startSession(svc, BuildConfig.MAC_IP)
+            if (live.connected || live.connecting) {
+                activeHost = pairingRetryHost(live.hostAddress, hostDraft)
+                if (activeHost == null) svc.disconnect()
+                else if (live.connecting) reconnectWindow.open(nowMs())
+            }
+            collector = lifecycleScope.launch { svc.telemetry.collect { onSessionState(svc, it) } }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -369,6 +439,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hostDraft = initialPairingHost(pairingPrefs.getString("mac_host", null), BuildConfig.MAC_IP)
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
         startForegroundService(intent)
@@ -398,7 +469,23 @@ class MainActivity : ComponentActivity() {
                     geometry = geometry,
                     telemetry = telemetry,
                     inbound = inbound,
-                    defaultHost = BuildConfig.MAC_IP,
+                    pairingPanel = {
+                        ConnectPanel(
+                            state = telemetry,
+                            host = hostDraft,
+                            phoneHint = phoneHint,
+                            reconnecting = reconnecting,
+                            attempted = activeHost != null,
+                            canConnect = session != null,
+                            scanning = scanning,
+                            scanMessage = scanMessage,
+                            onEdit = ::editHost,
+                            onForget = ::forgetHost,
+                            onScan = ::scanHost,
+                            onCancel = ::disconnectSession,
+                            onConnect = { session?.let { startSession(it, hostDraft) } }
+                        )
+                    },
                     micMessage = telemetry.micError ?: micMessage,
                     onDismissMicMessage = {
                         micMessage = null
@@ -415,12 +502,8 @@ class MainActivity : ComponentActivity() {
                                 else "Mac audio unavailable. Wait for video and mute the microphone, then try again."
                         }
                     },
-                    reconnecting = reconnecting,
                     onCancel = ::disconnectSession,
-                    onConnect = { host ->
-                        autoReconnect = true
-                        session?.let { startSession(it, host) }
-                    },
+                    onReconnect = { session?.let { startSession(it, hostDraft) } },
                     onRetry = { session?.retryVideo() },
                     onViewport = {
                         viewport = it
@@ -456,6 +539,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        lifecycleScope.launch { phoneHint = withContext(Dispatchers.IO) { phoneTailscaleHint() } }
         // Re-assess on return: a still-open window resumes with its remaining wait, an expired one
         // stays expired, so nothing fires late after a background trip.
         session?.let { onSessionState(it, it.telemetry.value) }
@@ -481,7 +565,7 @@ private fun FolioRootScreen(
     geometry: PostureGeometry?,
     telemetry: SessionTelemetry,
     inbound: ControlFrame?,
-    defaultHost: String,
+    pairingPanel: @Composable () -> Unit,
     micMessage: String?,
     onDismissMicMessage: () -> Unit,
     onMic: () -> Unit,
@@ -490,9 +574,8 @@ private fun FolioRootScreen(
     onDictate: () -> Unit,
     onCancelDictation: () -> Unit,
     onAudio: () -> Unit,
-    reconnecting: Boolean,
     onCancel: () -> Unit,
-    onConnect: (String) -> Unit,
+    onReconnect: () -> Unit,
     onRetry: () -> Unit,
     onViewport: (ResizeRequest) -> Unit,
     onSurface: (android.view.Surface) -> Unit,
@@ -555,7 +638,7 @@ private fun FolioRootScreen(
                     enter = fadeIn(tween(150, easing = KiriTheme.motion.enter)),
                     exit = fadeOut(tween(160, easing = KiriTheme.motion.exit))
                 ) {
-                    ConnectPanel(telemetry, defaultHost, reconnecting, onCancel, onConnect)
+                    pairingPanel()
                 }
                 if (telemetry.connected) {
                     DisplayModeToggle(
@@ -593,7 +676,7 @@ private fun FolioRootScreen(
                         onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
                         onWindows = { windowsOpen = true },
                         onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
-                        onReconnect = { onConnect(telemetry.hostAddress.ifBlank { defaultHost }) },
+                        onReconnect = onReconnect,
                         onPause = pause,
                         onStop = stop
                     )
@@ -777,14 +860,23 @@ private fun DisplayModeToggle(
 @Composable
 private fun ConnectPanel(
     state: SessionTelemetry,
-    defaultHost: String,
+    host: String,
+    phoneHint: String?,
     reconnecting: Boolean,
+    attempted: Boolean,
+    canConnect: Boolean,
+    scanning: Boolean,
+    scanMessage: String?,
+    onEdit: (String) -> Unit,
+    onForget: () -> Unit,
+    onScan: () -> Unit,
     onCancel: () -> Unit,
-    onConnect: (String) -> Unit
+    onConnect: () -> Unit
 ) {
     val colors = KiriTheme.colors
-    val host = defaultHost
-    val attempted = host.trim() == state.hostAddress && state.hostAddress.isNotBlank()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val valid = tailscaleIpv4(host) != null
     val statusDot = when {
         state.connecting -> colors.cobalt
         reconnecting || attempted -> colors.arm
@@ -794,11 +886,12 @@ private fun ConnectPanel(
         shape = RoundedCornerShape(16.dp),
         color = colors.surface,
         modifier = Modifier
+            .safeDrawingPadding()
             .padding(16.dp)
             .widthIn(max = 368.dp)
             .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
     ) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(6.dp).clip(CircleShape).background(statusDot))
                 Text("FOLIO", style = KiriTheme.type.label, color = colors.inkDim)
@@ -809,30 +902,55 @@ private fun ConnectPanel(
                     state.connecting -> "Connecting to Mac…"
                     reconnecting -> "Mac unreachable. Reconnecting…"
                     attempted -> "Can’t reach your Mac"
-                    else -> "Connect to your Mac"
+                    else -> "Pair with your Mac"
                 },
-                style = KiriTheme.type.title,
+                style = MaterialTheme.typography.headlineSmall,
                 color = colors.ink
             )
             Text(
                 text = if (attempted && !state.connecting) {
-                    "Check the Mac address, network connection, and that Folio is running on your Mac."
+                    "Check the Mac address in Tailscale and confirm Folio is running on your Mac."
                 } else {
-                    "Open Folio on your Mac with Screen Recording and Accessibility allowed."
+                    "Open Tailscale on both devices. Enter your phone’s Tailscale IPv4 in Folio on your Mac. Verify both addresses in Tailscale."
                 },
-                style = KiriTheme.type.body,
+                style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkDim
             )
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(host, modifier = Modifier.weight(1f), color = colors.ink)
-                Button(
-                    enabled = !state.connecting && host.isNotBlank(),
-                    onClick = { onConnect(host.trim()) },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.cobalt, contentColor = colors.ink)
-                ) {
-                    Text(if (attempted) "Retry" else "Connect", maxLines = 1, softWrap = false)
+            if (phoneHint != null) {
+                Text("Phone address hint: $phoneHint", color = colors.ink, style = KiriTheme.type.numeric)
+            }
+            OutlinedTextField(
+                value = host,
+                onValueChange = onEdit,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Mac Tailscale IPv4") },
+                placeholder = { Text("Type or paste the address") },
+                textStyle = KiriTheme.type.numeric,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                singleLine = true,
+                enabled = !scanning,
+                isError = host.isNotEmpty() && !valid,
+                supportingText = if (host.isNotEmpty() && !valid) {
+                    { Text("Use four numbers in 100.64.0.0–100.127.255.255, with no leading zeros or spaces.") }
+                } else if (host.isEmpty()) {
+                    { Text("Use the address or QR shown by Folio on your Mac.") }
+                } else null
+            )
+            if (scanMessage != null) Text(scanMessage, style = MaterialTheme.typography.bodyMedium, color = colors.inkDim)
+            Button(
+                enabled = canConnect && valid && !state.connecting && !scanning,
+                onClick = { keyboard?.hide(); focus.clearFocus(); onConnect() },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            ) {
+                Text(if (attempted) "Retry" else "Connect")
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(enabled = !scanning, onClick = { keyboard?.hide(); focus.clearFocus(); onScan() }) {
+                    Text(if (scanning) "Scanning…" else "Scan QR")
+                }
+                TextButton(onClick = onForget) {
+                    Text("Forget Mac")
                 }
             }
             if (reconnecting || state.connecting) {

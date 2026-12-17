@@ -104,53 +104,6 @@ public enum KiriAgentState: String, Sendable, Equatable, CaseIterable {
     case stopped
 }
 
-/// Endpoint hint displayed in the Folio app section.
-public struct KiriPairing: Sendable, Equatable {
-    public var host: String
-    public var port: UInt16
-
-    public init(host: String, port: UInt16 = KiriWire.controlPort) {
-        self.host = host
-        self.port = port
-    }
-
-    /// Best-effort Tailscale IPv4 hint; falls back to loopback if no candidate is found.
-    public static func localLAN(port: UInt16 = KiriWire.controlPort) -> KiriPairing {
-        KiriPairing(host: preferredLANAddress(), port: port)
-    }
-
-    public static func preferredLANAddress() -> String {
-        var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return "127.0.0.1" }
-        defer { freeifaddrs(head) }
-
-        var cursor: UnsafeMutablePointer<ifaddrs>? = first
-        while let pointer = cursor {
-            let interface = pointer.pointee
-            cursor = interface.ifa_next
-            guard let address = interface.ifa_addr else { continue }
-            guard address.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let flags = Int32(interface.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
-            var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            let result = getnameinfo(
-                address,
-                socklen_t(address.pointee.sa_len),
-                &hostBuffer,
-                socklen_t(hostBuffer.count),
-                nil,
-                0,
-                NI_NUMERICHOST
-            )
-            guard result == 0 else { continue }
-            let ip = String(decoding: hostBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            let parts = ip.split(separator: ".")
-            if parts.count == 4, parts[0] == "100", (64...127).contains(Int(parts[1]) ?? 0) { return ip }
-        }
-        return "127.0.0.1"
-    }
-}
-
 /// Read-only TCC snapshot. Never prompts and never retries.
 public struct KiriPermissions: Sendable, Equatable {
     public var screenRecording: Bool
@@ -192,6 +145,7 @@ public struct KiriAgentActions: Sendable {
 
 private enum KiriPanelMetrics {
     static let width: CGFloat = 320
+    static let height: CGFloat = 460
     static let horizontalPadding: CGFloat = 16
 }
 
@@ -257,7 +211,7 @@ final class KiriStatusModel: ObservableObject {
     @Published var display: KiriDisplayState? = nil
     @Published var encoder: String = "Idle"
     @Published var agent: KiriAgentState = .stopped
-    @Published var pairing: KiriPairing = .localLAN()
+    @Published var macHint: (ip: TailscaleIPv4, qr: CGImage?)?
     @Published var permissions = KiriPermissions(screenRecording: false, accessibility: false)
 
     @Published var actions = KiriAgentActions()
@@ -270,6 +224,12 @@ final class KiriStatusModel: ObservableObject {
     /// re-activates while the panel is visible). No timers, no retries.
     func refreshPermissions() {
         permissions = KiriPermissions.current()
+    }
+
+    func refreshMacHint() {
+        let ip = macTailscaleHint()
+        guard ip != macHint?.ip else { return }
+        macHint = ip.map { ($0, macIPQRCode($0)) }
     }
 
     func openScreenRecordingSettings() {
@@ -340,16 +300,12 @@ public final class MenuBarController {
     /// nonisolated but known to be on the main thread. Precondition: main thread.
     @discardableResult
     public nonisolated static func installOnMainThread(
-        actions: KiriAgentActions = KiriAgentActions(),
-        pairingHost: String? = nil
+        actions: KiriAgentActions = KiriAgentActions()
     ) -> MenuBarController {
         precondition(Thread.isMainThread, "MenuBarController.installOnMainThread must run on the main thread")
         return MainActor.assumeIsolated {
             let controller = MenuBarController()
             controller.setActions(actions)
-            if let pairingHost {
-                controller.setPairingHost(pairingHost)
-            }
             controller.install()
             return controller
         }
@@ -380,7 +336,7 @@ public final class MenuBarController {
         let host = NSHostingController(rootView: KiriStatusPanel(model: model))
         host.sizingOptions = [.preferredContentSize]
         pop.contentViewController = host
-        pop.contentSize = NSSize(width: KiriPanelMetrics.width, height: 460)
+        pop.contentSize = NSSize(width: KiriPanelMetrics.width, height: KiriPanelMetrics.height)
 
         if let dark = NSAppearance(named: .darkAqua) {
             pop.appearance = dark
@@ -425,6 +381,7 @@ public final class MenuBarController {
     public func showPanel() {
         guard let button = statusItem?.button, let popover else { return }
         model.refreshPermissions()
+        model.refreshMacHint()
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
@@ -508,14 +465,6 @@ public final class MenuBarController {
         apply { $0.agent = state }
     }
 
-    public nonisolated func setPairingHost(_ host: String, port: UInt16 = KiriWire.controlPort) {
-        apply { $0.pairing = KiriPairing(host: host, port: port) }
-    }
-
-    public nonisolated func setPairing(_ pairing: KiriPairing) {
-        apply { $0.pairing = pairing }
-    }
-
     public nonisolated func setActions(_ actions: KiriAgentActions) {
         apply { $0.actions = actions }
     }
@@ -586,18 +535,34 @@ struct KiriStatusPanel: View {
                 .fill(KiriPalette.porcelain.opacity(0.10))
                 .frame(height: 1)
 
-            VStack(alignment: .leading, spacing: 16) {
-                KiriSessionSection(model: model)
-                KiriPermissionsSection(model: model)
-                KiriFolioAppSection(model: model)
-                if model.hasAgent {
-                    KiriAgentSection(model: model)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    KiriFolioAppSection(model: model)
+                    KiriSessionSection(model: model)
+                    KiriPermissionsSection(model: model)
+                    if model.hasAgent {
+                        KiriAgentSection(model: model)
+                    }
                 }
+                .padding(.horizontal, KiriPanelMetrics.horizontalPadding)
+                .padding(.vertical, 14)
             }
+            Divider()
+            HStack {
+                if pinnedPhoneIP == nil {
+                    Button("Forget phone & Quit") {
+                        PhonePairing.forget()
+                        NSApplication.shared.terminate(nil)
+                    }
+                }
+                Spacer()
+                Button("Quit Folio") { NSApplication.shared.terminate(nil) }
+            }
+            .font(.system(size: 11))
             .padding(.horizontal, KiriPanelMetrics.horizontalPadding)
-            .padding(.vertical, 14)
+            .padding(.vertical, 10)
         }
-        .frame(width: KiriPanelMetrics.width, alignment: .leading)
+        .frame(width: KiriPanelMetrics.width, height: KiriPanelMetrics.height, alignment: .leading)
         .background(KiriPalette.obsidian)
         .preferredColorScheme(.dark)
         .onAppear { model.refreshPermissions() }
@@ -800,18 +765,34 @@ struct KiriFolioAppSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            KiriSectionTitle(text: "Folio app")
-            Text("Build the Android app with -PfolioMacIp=<Mac Tailscale IPv4>. Confirm the address with `tailscale ip -4` on the Mac.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(KiriPalette.porcelain)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(model.pairing.host == "127.0.0.1"
-                 ? "Mac endpoint hint: unavailable"
-                 : "Mac endpoint hint: \(model.pairing.host):\(model.pairing.port)")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(KiriPalette.porcelain.opacity(0.62))
-                .textSelection(.enabled)
+            KiriSectionTitle(text: "Mac Tailscale IPv4")
+            if let hint = model.macHint {
+                HStack(spacing: 12) {
+                    if let qr = hint.qr {
+                        Image(decorative: qr, scale: 1)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 120, height: 120)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(hint.ip.value)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .textSelection(.enabled)
+                        Text(hint.qr == nil ? "Enter this hint in Folio on your phone. Verify it in Tailscale on this Mac."
+                             : "Scan in Folio on your phone. Verify this hint in Tailscale on this Mac.")
+                        Button("Copy Mac IP") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(hint.ip.value, forType: .string)
+                        }
+                    }
+                }
+            } else {
+                Text("Mac IP hint unavailable. Check Tailscale on this Mac, then reopen this panel.")
+            }
         }
+        .font(.system(size: 11.5))
+        .foregroundStyle(KiriPalette.porcelain)
     }
 }
 

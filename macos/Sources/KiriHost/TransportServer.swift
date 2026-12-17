@@ -3,7 +3,7 @@ import Network
 import Synchronization
 import KiriProtocol
 
-/// Private Fold build. All connection state and send continuations run on queue.
+/// Only the approved phone may connect. Connection state and send continuations run on queue.
 public final class TransportServer: @unchecked Sendable {
     private static let maxControlBufferBytes = 1_048_576
     private let queue = DispatchQueue(label: "dev.kiri.transport", qos: .userInteractive)
@@ -37,9 +37,13 @@ public final class TransportServer: @unchecked Sendable {
     public var onHeartbeatTimeout: (@Sendable () -> Void)?
     public var onMediaReady: (@Sendable () -> Void)?
 
-    public init() {}
+    private let peerIP: String
 
-    private static func allowed(_ conn: NWConnection) -> Bool {
+    init(peer: TailscaleIPv4) {
+        self.peerIP = peer.value
+    }
+
+    private func allowed(_ conn: NWConnection) -> Bool {
         guard case let .hostPort(host, _) = conn.endpoint,
               let fold = IPv4Address(peerIP) else { return false }
         switch host {
@@ -217,7 +221,7 @@ public final class TransportServer: @unchecked Sendable {
     }
 
     private func acceptControl(_ conn: NWConnection) {
-        guard Self.allowed(conn) else { conn.cancel(); return }
+        guard allowed(conn) else { conn.cancel(); return }
         // A UDP prime can arrive before the first TCP listener callback.
         if activeControlConn != nil { disconnect() }
         activeControlConn = conn
@@ -244,7 +248,7 @@ public final class TransportServer: @unchecked Sendable {
     }
 
     private func acceptUdp(_ conn: NWConnection) {
-        guard Self.allowed(conn) else { conn.cancel(); return }
+        guard allowed(conn) else { conn.cancel(); return }
         micSink.reset()
         activeUdpConn?.cancel()
         activeUdpConn = conn

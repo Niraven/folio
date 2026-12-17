@@ -1,38 +1,33 @@
-# Folio for Android
+# Folio Connect for Android
 
-The Android client is called **Folio Connect**. Build it on a computer, not on the phone. These commands use a Mac shell and start in the cloned repository root.
+## Install with Android Studio
+
+Use this path for the open-source preview. There is no official signed APK download yet. Android Studio creates a locally signed build for your phone. You do not need to edit code or enter addresses during the build.
+
+1. On your computer, install [Android Studio](https://developer.android.com/studio) and finish its SDK setup. [Download the Folio source ZIP](https://github.com/Niraven/folio/archive/refs/tags/v0.2.0.zip) and extract it.
+2. In Android Studio choose **Open** and select the **`android`** folder inside the extracted project, not the outer folder. Let Gradle sync. If prompted, install Android SDK Platform 35 and Build-Tools 34.0.0 in SDK Manager. The project includes the Gradle wrapper.
+3. On your Android 11+ phone, [enable USB debugging](https://developer.android.com/studio/run/device#setting-up). Connect a USB data cable and approve only your own computer.
+4. Choose the **app** configuration and your phone in Android Studio. Press **▶ Run**. Look for **Folio Connect**. Once it opens, disconnect the cable and turn off USB debugging. Normal operation uses Tailscale.
+5. Follow [First connection](../README.md#first-connection). Verify the phone address on your phone and the Mac address on your Mac. **Scan QR** uses Google Play services. If unavailable, type or paste the Mac IPv4 and tap **Connect**.
+
+**Updating:** use the same computer and local signing identity. If Android reports a signature mismatch, stop rather than deleting an existing installation. **Forget Mac** clears the saved destination, not the Mac’s authorization. Revoke the phone on the Mac separately.
 
 ## Build the app
 
-1. Install [JDK 21](https://adoptium.net/temurin/releases/?version=21). Install [Gradle 8.11.1](https://gradle.org/releases/) and put its `bin` directory on your `PATH`. This repository does not include `gradlew`.
-2. In [Android Studio’s SDK Manager](https://developer.android.com/studio/intro/update#sdk-manager), install Android SDK Platform 35, Android SDK Build-Tools 34.0.0 and Android SDK Platform-Tools. Enable **Show Package Details** to find specific versions. Note the SDK location.
-3. Replace the placeholder with your **Mac’s Tailscale IPv4**. If your SDK is elsewhere, change `ANDROID_HOME` too. The first build needs internet access for dependencies.
+For terminal users, install JDK 21 and the Android SDK components above plus Platform Tools. From the repository root on macOS, with one authorized phone connected:
 
 ```sh
 cd android
 export JAVA_HOME="$(/usr/libexec/java_home -v 21)"
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
-export MAC_IP='<Mac Tailscale IPv4>'
-gradle --version
-adb version
-gradle -PfolioMacIp="$MAC_IP" :app:assembleDebug
-```
-
-Check that Gradle reports **8.11.1** and Java **21**. On Linux, set `JAVA_HOME` and `ANDROID_HOME` to the actual installation directories instead of the two Mac defaults. The APK is `app/build/outputs/apk/debug/app-debug.apk`. It contains your Mac’s address. Do not publish it. Rebuild and reinstall if that address changes.
-
-## Install and connect
-
-On your own Android phone, [enable USB debugging](https://developer.android.com/studio/run/device#setting-up), connect a data cable, unlock the phone and approve only your own computer. From the same `android` directory:
-
-```sh
 adb devices
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:installDebug
 ```
 
-Proceed with installation only when one intended phone is listed as `device`. For `unauthorized`, check the prompt on the phone. If an installed copy uses a different signing key, stop rather than removing it. Disable USB debugging when finished. The regular connection uses Tailscale, not USB.
+Proceed only when the intended phone is the sole entry marked `device`. On Linux use your own JDK and SDK paths. For Windows use `gradlew.bat`. To build without a phone, use `./gradlew :app:assembleDebug`. The output is `app/build/outputs/apk/debug/app-debug.apk`. This is a local development build, not a distribution package.
 
-Start Folio on the Mac and check the permissions in its menu bar. Open **Folio Connect** on the phone. It connects to the built-in address; there is no scanner or address editor. If needed, tap **Retry**. Follow the [first connection check](../README.md#first-connection).
+The wrapper fetches Gradle 8.11.1 and verifies the distribution checksum. For a private preset only, supply `-PfolioMacIp=<Mac Tailscale IPv4>` with your own address. That build contains the address. Do not publish it. The preset never overrides a saved address or a deliberate **Forget Mac**.
 
 ## Voice
 
@@ -45,7 +40,7 @@ Mic is separate: it streams audio to the Mac virtual microphone, not text.
 From the same `android` directory with the variables above, run:
 
 ```sh
-gradle -PfolioMacIp="$MAC_IP" :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest
 ```
 
 These JVM tests do not require a connected phone. They do not verify live video, input permissions or recording. See the [device checklist](../docs/checks.md) for those checks.

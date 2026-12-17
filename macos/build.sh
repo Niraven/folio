@@ -3,14 +3,15 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 export LC_ALL=C
-ip=${FOLIO_PHONE_IP:-}
+ip=${FOLIO_PHONE_IP-}
 octet='(0|[1-9][0-9]?|1[0-9][0-9]|2[0-4][0-9]|25[0-5])'
 pattern="^100[.](6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])[.]$octet[.]$octet$"
-if ! [[ $ip =~ $pattern ]]; then
+mode=${1:-host}
+if [[ $mode == bridge || ${FOLIO_PHONE_IP+x} == x ]] && ! [[ $ip =~ $pattern ]]; then
     echo 'Set FOLIO_PHONE_IP to the paired phone Tailscale IPv4 (100.64.0.0/10).' >&2
     exit 2
 fi
-case ${1:-host} in
+case $mode in
     check) exit 0 ;;
     host) src=. ; target=KiriHost ;;
     bridge) src=bridge ; target=FolioMicBridge ;;
@@ -21,7 +22,13 @@ work=$(mktemp -d "$PWD/out/$target.XXXXXXXX")
 cp -R "$src/Package.swift" "$src/Sources" "$work/"
 if [[ $target == KiriHost ]]; then cp -R Tests "$work/"; fi
 cd "$work"
-printf 'let peerIP = "%s"\n' "$ip" > "Sources/$target/PhoneConfig.swift"
+if [[ $target == FolioMicBridge ]]; then
+    printf 'let peerIP = "%s"\n' "$ip" > "Sources/$target/PhoneConfig.swift"
+elif [[ -n $ip ]]; then
+    printf 'let pinnedPhoneIP: String? = "%s"\n' "$ip" > Sources/KiriHost/PhoneConfig.swift
+else
+    printf 'let pinnedPhoneIP: String? = nil\n' > Sources/KiriHost/PhoneConfig.swift
+fi
 swift build -c release --product "$target" --disable-dependency-cache
 bin=$(swift build -c release --show-bin-path)
 if [[ $target == KiriHost ]]; then
