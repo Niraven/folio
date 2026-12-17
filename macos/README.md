@@ -4,11 +4,17 @@ Use macOS 15 or newer, Swift 6 with the macOS SDK (Xcode or Command Line Tools),
 
 ## Build the menu bar app
 
-From this directory, replace the placeholder with the phone's IPv4 from Tailscale, not the Mac's address:
+From the repository root in Terminal, replace the placeholder with the **phone’s Tailscale IPv4**, not the Mac’s. Check `swift --version` for Swift 6 or newer. If Swift or the SDK is missing, install [Xcode or Command Line Tools](https://developer.apple.com/xcode/resources/) first.
 
-    export FOLIO_PHONE_IP='<phone Tailscale IPv4>'
-    bash build.sh check
-    bash build.sh
+```sh
+cd macos
+swift --version
+export FOLIO_PHONE_IP='<phone Tailscale IPv4>'
+bash build.sh check
+bash build.sh
+```
+
+`check` validates the address format, not connectivity. Stay in `macos` for the other commands in this guide. Use a new Terminal tab at the repository root for the [Android build](../android/README.md#build-the-app).
 
 Use the script rather than bare `swift build`: it validates the address, generates PhoneConfig.swift inside a private copy under out/, builds for the current architecture and verifies the ad hoc signature. The last line gives the path to Folio.app (dev.folio.host). Each build gets a fresh directory. Keep out/ private: generated sources and binaries contain the phone address. Rebuild both app and optional bridge if pairing changes. Do not distribute paired builds.
 
@@ -16,7 +22,7 @@ Use the script rather than bare `swift build`: it validates the address, generat
 
 Quit any previous host. Keep a backup outside Applications before replacing it. In Finder copy only the built Folio.app to ~/Applications. Open your own local build there. Grant Screen & System Audio Recording for capture and Accessibility for remote input under System Settings > Privacy & Security. Restart Folio if prompted. Do not disable Gatekeeper or reset system permissions.
 
-Connect the phone to the Mac's Tailscale IPv4. Verify the address in the pairing panel against Tailscale, particularly with multiple VPNs. Extended display creation waits for a valid phone layout; mirror mode uses the built-in display. Extended mode relies on private macOS display APIs that may change between releases.
+Folio runs in the menu bar. Open Folio Connect on Android to start the connection. Pairing uses addresses embedded at build time, not a QR scan. Confirm the Mac address in Tailscale, particularly with multiple VPNs. Mirror mode requires a built-in display that is on and active. Extended display creation waits for a valid phone layout. Extended mode relies on private macOS display APIs that may change between releases.
 
 Allow only the paired phone to reach TCP 7710 and UDP 7713 on the Mac via tailnet policy. Add UDP 7714 only for the optional bridge. Do not forward ports. The host checks source IP on both listeners, including audio. This is not application authentication: rely on Tailscale for encryption and device identity. Restrict other networks with a firewall, particularly where overlapping address ranges or spoofed UDP are possible.
 

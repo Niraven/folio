@@ -2,8 +2,6 @@ import AppKit
 import ApplicationServices
 import Combine
 import CoreGraphics
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import Foundation
 import SwiftUI
 
@@ -57,15 +55,6 @@ enum KiriPalette {
     static let obsidian = Color(hex: KiriPalette.obsidianHex)
     static let porcelain = Color(hex: KiriPalette.porcelainHex)
     static let cobalt = Color(hex: KiriPalette.cobaltHex)
-
-    static func nsColor(hex: UInt32, alpha: CGFloat = 1.0) -> NSColor {
-        NSColor(
-            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255.0,
-            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
-            blue: CGFloat(hex & 0xFF) / 255.0,
-            alpha: alpha
-        )
-    }
 }
 
 extension Color {
@@ -115,7 +104,7 @@ public enum KiriAgentState: String, Sendable, Equatable, CaseIterable {
     case stopped
 }
 
-/// Pairing payload rendered as a QR code. Always `kiri://pair?host=…&port=7710`.
+/// Endpoint hint displayed in the Folio app section.
 public struct KiriPairing: Sendable, Equatable {
     public var host: String
     public var port: UInt16
@@ -125,14 +114,7 @@ public struct KiriPairing: Sendable, Equatable {
         self.port = port
     }
 
-    /// `kiri://pair?host=<host>&port=<port>` — the URI handed to the Android client.
-    public var uri: String {
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
-        let escapedHost = host.addingPercentEncoding(withAllowedCharacters: allowed) ?? host
-        return "kiri://pair?host=\(escapedHost)&port=\(port)"
-    }
-
-    /// Best-effort LAN address of this Mac, preferring Wi-Fi/Ethernet over tunnels and bridges.
+    /// Best-effort Tailscale IPv4 hint; falls back to loopback if no candidate is found.
     public static func localLAN(port: UInt16 = KiriWire.controlPort) -> KiriPairing {
         KiriPairing(host: preferredLANAddress(), port: port)
     }
@@ -211,7 +193,6 @@ public struct KiriAgentActions: Sendable {
 private enum KiriPanelMetrics {
     static let width: CGFloat = 320
     static let horizontalPadding: CGFloat = 16
-    static let qrPointSize: CGFloat = 84
 }
 
 extension KiriDisplayState {
@@ -279,7 +260,11 @@ final class KiriStatusModel: ObservableObject {
     @Published var pairing: KiriPairing = .localLAN()
     @Published var permissions = KiriPermissions(screenRecording: false, accessibility: false)
 
-    var actions = KiriAgentActions()
+    @Published var actions = KiriAgentActions()
+
+    var hasAgent: Bool {
+        actions.onPause != nil || actions.onResume != nil || actions.onStop != nil
+    }
 
     /// Single non-prompting read, performed when the panel opens (and when the app
     /// re-activates while the panel is visible). No timers, no retries.
@@ -325,74 +310,6 @@ private enum KiriSystemSettings {
     }
 }
 
-// MARK: - QR rendering
-
-enum KiriQRCodeRenderer {
-    /// Renders `payload` with CIQRCodeGenerator: obsidian modules on a porcelain ground with a
-    /// 4-module quiet zone so every Android scanner sees a spec-compliant code.
-    static func image(
-        for payload: String,
-        pointSize: CGFloat,
-        modulePixels: Int = 10,
-        quietZoneModules: Int = 4
-    ) -> NSImage? {
-        guard let data = payload.data(using: .utf8), !data.isEmpty else { return nil }
-
-        let generator = CIFilter.qrCodeGenerator()
-        generator.message = data
-        generator.correctionLevel = "M"
-        guard let base = generator.outputImage else { return nil }
-
-        let tint = CIFilter.falseColor()
-        tint.inputImage = base
-        tint.color0 = CIColor(
-            red: CGFloat((KiriPalette.obsidianHex >> 16) & 0xFF) / 255.0,
-            green: CGFloat((KiriPalette.obsidianHex >> 8) & 0xFF) / 255.0,
-            blue: CGFloat(KiriPalette.obsidianHex & 0xFF) / 255.0,
-            alpha: 1.0
-        )
-        tint.color1 = CIColor(
-            red: CGFloat((KiriPalette.porcelainHex >> 16) & 0xFF) / 255.0,
-            green: CGFloat((KiriPalette.porcelainHex >> 8) & 0xFF) / 255.0,
-            blue: CGFloat(KiriPalette.porcelainHex & 0xFF) / 255.0,
-            alpha: 1.0
-        )
-        guard let tinted = tint.outputImage else { return nil }
-
-        let scaled = tinted.transformed(
-            by: CGAffineTransform(scaleX: CGFloat(max(1, modulePixels)), y: CGFloat(max(1, modulePixels)))
-        )
-        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-        guard let coreImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return nil }
-
-        let coreSide = coreImage.width
-        let quiet = max(0, quietZoneModules) * max(1, modulePixels)
-        let totalSide = coreSide + quiet * 2
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil,
-                  width: totalSide,
-                  height: totalSide,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              )
-        else { return nil }
-
-        context.setFillColor(KiriPalette.nsColor(hex: KiriPalette.porcelainHex).cgColor)
-        context.fill(CGRect(x: 0, y: 0, width: CGFloat(totalSide), height: CGFloat(totalSide)))
-        context.interpolationQuality = .none
-        context.draw(
-            coreImage,
-            in: CGRect(x: CGFloat(quiet), y: CGFloat(quiet), width: CGFloat(coreSide), height: CGFloat(coreSide))
-        )
-        guard let padded = context.makeImage() else { return nil }
-
-        return NSImage(cgImage: padded, size: NSSize(width: pointSize, height: pointSize))
-    }
-}
-
 // MARK: - MenuBarController
 
 @MainActor
@@ -402,7 +319,7 @@ public final class MenuBarController {
     private var popover: NSPopover?
     private var activationObserver: NSObjectProtocol?
     private var screenRecordingAlert: NSAlert?
-    private lazy var runningStatusImage: NSImage? = {
+    private lazy var folioStatusImage: NSImage? = {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size)
         for pixels in [18, 36] {
@@ -623,8 +540,9 @@ public final class MenuBarController {
     private func refreshStatusItemChrome() {
         guard let button = statusItem?.button else { return }
 
+        let agent = model.hasAgent ? model.agent : .running
         let symbolName: String
-        switch model.agent {
+        switch agent {
         case .stopped:
             symbolName = "stop.circle.fill"
         case .paused:
@@ -633,8 +551,8 @@ public final class MenuBarController {
             symbolName = model.connection.isLive ? "rectangle.on.rectangle" : "rectangle.slash"
         }
 
-        let runningImage = model.agent == .running ? runningStatusImage : nil
-        if let image = runningImage ?? NSImage(systemSymbolName: symbolName, accessibilityDescription: "Folio") {
+        let templateImage = agent == .running ? folioStatusImage : nil
+        if let image = templateImage ?? NSImage(systemSymbolName: symbolName, accessibilityDescription: "Folio") {
             image.isTemplate = true
             button.imagePosition = .imageOnly
             button.image = image
@@ -644,8 +562,9 @@ public final class MenuBarController {
             button.image = nil
             button.title = "Folio"
         }
-        button.alphaValue = runningImage != nil && !model.connection.isLive ? 0.55 : 1
-        let status = "\(model.connection.valueText) · \(model.agent.displayLabel)"
+        button.alphaValue = templateImage != nil && !model.connection.isLive ? 0.55 : 1
+        var status = model.connection.valueText
+        if model.hasAgent { status += " · \(model.agent.displayLabel)" }
         button.toolTip = status
         button.setAccessibilityLabel("Folio: \(status)")
     }
@@ -670,8 +589,10 @@ struct KiriStatusPanel: View {
             VStack(alignment: .leading, spacing: 16) {
                 KiriSessionSection(model: model)
                 KiriPermissionsSection(model: model)
-                KiriPairingSection(model: model)
-                KiriAgentSection(model: model)
+                KiriFolioAppSection(model: model)
+                if model.hasAgent {
+                    KiriAgentSection(model: model)
+                }
             }
             .padding(.horizontal, KiriPanelMetrics.horizontalPadding)
             .padding(.vertical, 14)
@@ -687,7 +608,7 @@ struct KiriPanelHeader: View {
     @ObservedObject var model: KiriStatusModel
 
     private var dotColor: Color {
-        switch model.agent {
+        switch model.hasAgent ? model.agent : .running {
         case .stopped:
             return KiriPalette.porcelain.opacity(0.30)
         case .paused:
@@ -874,71 +795,23 @@ struct KiriPermissionPill: View {
     }
 }
 
-struct KiriPairingSection: View {
+struct KiriFolioAppSection: View {
     @ObservedObject var model: KiriStatusModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            KiriSectionTitle(text: "Pair device")
-            HStack(alignment: .top, spacing: 12) {
-                KiriQRCodeView(payload: model.pairing.uri, pointSize: KiriPanelMetrics.qrPointSize)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Scan with the Folio app")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(KiriPalette.porcelain)
-                    Text(model.pairing.uri)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(KiriPalette.porcelain.opacity(0.50))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    Text("Same Wi-Fi as this Mac")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(KiriPalette.porcelain.opacity(0.32))
-                }
-                Spacer(minLength: 0)
-            }
+            KiriSectionTitle(text: "Folio app")
+            Text("Build the Android app with -PfolioMacIp=<Mac Tailscale IPv4>. Confirm the address with `tailscale ip -4` on the Mac.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(KiriPalette.porcelain)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(model.pairing.host == "127.0.0.1"
+                 ? "Mac endpoint hint: unavailable"
+                 : "Mac endpoint hint: \(model.pairing.host):\(model.pairing.port)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(KiriPalette.porcelain.opacity(0.62))
+                .textSelection(.enabled)
         }
-    }
-}
-
-struct KiriQRCodeView: View {
-    let payload: String
-    let pointSize: CGFloat
-
-    @State private var image: NSImage? = nil
-
-    init(payload: String, pointSize: CGFloat) {
-        self.payload = payload
-        self.pointSize = pointSize
-    }
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(KiriPalette.porcelain)
-            if let image {
-                Image(nsImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: pointSize, height: pointSize)
-            } else {
-                Image(systemName: "qrcode")
-                    .font(.system(size: pointSize * 0.4))
-                    .foregroundStyle(KiriPalette.obsidian.opacity(0.55))
-            }
-        }
-        .frame(width: pointSize, height: pointSize)
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(KiriPalette.cobalt.opacity(0.45), lineWidth: 1)
-        }
-        .onAppear { regenerate() }
-        .onChange(of: payload) { _, _ in regenerate() }
-        .accessibilityLabel("Folio pairing QR code")
-    }
-
-    private func regenerate() {
-        image = KiriQRCodeRenderer.image(for: payload, pointSize: pointSize)
     }
 }
 
@@ -978,7 +851,7 @@ struct KiriAgentSection: View {
                 KiriActionButton(
                     title: "Stop",
                     emphasis: .quiet,
-                    isEnabled: model.agent != .stopped
+                    isEnabled: model.agent != .stopped && model.actions.onStop != nil
                 ) {
                     model.stopAgent()
                 }

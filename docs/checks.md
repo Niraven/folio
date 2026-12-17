@@ -16,7 +16,8 @@ The bridge returns 12 bytes to the paired sender after the live audio and defaul
 
 ## Troubleshooting
 
-- **Blank picture:** confirm pairing addresses, tailnet rules and Mac screen permission, then use Refresh video. Try Mirror Mac before extended mode.
+- **Cannot connect:** make sure the Mac is awake, Folio is running, and both devices are online in Tailscale. Compare the phone’s displayed destination to the Mac’s Tailscale IPv4. The Mac host must have been built for the phone’s address. Verify TCP 7710 and UDP 7713 are allowed only between the paired devices. Tap **Retry**.
+- **Blank picture:** check Screen & System Audio Recording permission for this build and reopen Folio if prompted. In **Mirror Mac**, keep the built-in display active. In **Fold desktop**, try **Windows** to bring a window to the new desktop. Try **⋯ → Refresh video**, then **Reconnect**.
 - **Input not working:** check Accessibility for the current host build. Complete security dialogs on the Mac itself.
 - **No ACK or Route lost:** check that the Android client and Mac bridge are up to date, and allow return traffic from UDP 7714. Check the Mac for a pending microphone prompt. If you selected Folio Microphone manually, mute, restore your normal input and retry. The bridge only confirms a switch it made itself.
 - **No audio:** verify that the virtual input appears in Audio MIDI Setup, the bridge is running and Android granted microphone access. Turn off other remote microphone tools. Reopen the receiving app after enabling Mic if it caches its device.

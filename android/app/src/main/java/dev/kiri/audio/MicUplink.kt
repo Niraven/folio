@@ -8,6 +8,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketAddress
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -61,7 +62,7 @@ internal class MicUplink(host: InetAddress, private val sequence: AtomicInteger)
             while (!socket.isClosed) {
                 packet.length = buffer.capacity()
                 socket.receive(packet)
-                if (packet.socketAddress != destination || packet.length != 12 || buffer.getInt(0) != 0x464D4131) continue
+                if (!matchesAckPeer(packet.socketAddress, destination) || packet.length != 12 || buffer.getInt(0) != 0x464D4131) continue
                 val seq = buffer.getInt(4)
                 val timestamp = buffer.getInt(8)
                 synchronized(this) {
@@ -83,6 +84,9 @@ internal class MicUplink(host: InetAddress, private val sequence: AtomicInteger)
     override fun close() = socket.close()
 
     companion object {
+        fun matchesAckPeer(source: SocketAddress, destination: InetSocketAddress): Boolean =
+            source == destination
+
         private const val FRESH_NS = 350_000_000L
         const val ROUTE_TIMEOUT_NS = 2_000_000_000L
     }
