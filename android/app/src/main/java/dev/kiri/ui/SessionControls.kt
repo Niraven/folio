@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import dev.kiri.audio.MicRoute
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -60,11 +61,13 @@ fun SessionControls(
     inputMode: SurfaceInputMode,
     agentState: String,
     micTransmitting: Boolean,
+    micRoute: MicRoute,
     audioPlaying: Boolean,
     onAudio: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleInputMode: () -> Unit,
     onMic: () -> Unit,
+    onSkydive: () -> Unit,
     onKeyboard: () -> Unit,
     onWindows: () -> Unit,
     onRefresh: () -> Unit,
@@ -202,7 +205,8 @@ fun SessionControls(
                         if (spanY > 0f) lift = (lift - delta.y / spanY).coerceIn(0f, 1f)
                     }
                 }.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                @Composable fun key(label: String, selectedNow: Boolean = false, description: String = label, action: () -> Unit) {
+                @Composable fun key(label: String, selectedNow: Boolean = false, description: String = label,
+                    detail: String? = null, cobalt: Boolean = false, action: () -> Unit) {
                     val active by animateFloatAsState(if (selectedNow) 1f else 0f, tween(120, easing = motion.enter), label = "Input selection")
                     val interaction = remember { MutableInteractionSource() }
                     val pressed by interaction.collectIsPressedAsState()
@@ -214,26 +218,33 @@ fun SessionControls(
                             when {
                                 active > 0.01f -> colors.cobalt.copy(alpha = active)
                                 pressed -> colors.elevated
+                                cobalt -> colors.cobalt.copy(alpha = .15f)
                                 else -> Color.Transparent
                             }
                         )
-                        .border(1.dp, Color.White.copy(alpha = .12f * active), KiriTheme.shapes.capsule)
+                        .border(1.dp, if (cobalt) colors.cobalt.copy(alpha = .55f)
+                            else Color.White.copy(alpha = .12f * active), KiriTheme.shapes.capsule)
                         .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
                             interactionTick++; expanded = false; hint = false; action()
                         }
                         .semantics { contentDescription = description; if (label == "Touch" || label == "Trackpad") selected = selectedNow }
                         .padding(horizontal = if (compact) 10.dp else 13.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            label,
-                            style = KiriTheme.type.body.copy(fontWeight = if (selectedNow) FontWeight.Medium else FontWeight.Normal),
-                            color = when {
-                                description.startsWith("Mute") -> colors.live
-                                selectedNow -> colors.ink
-                                else -> colors.ink.copy(alpha = 0.84f)
-                            },
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                label,
+                                style = KiriTheme.type.body.copy(fontWeight = if (selectedNow) FontWeight.Medium else FontWeight.Normal),
+                                color = when {
+                                    label == "Mute" -> colors.live
+                                    selectedNow -> colors.ink
+                                    else -> colors.ink.copy(alpha = 0.84f)
+                                },
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (detail != null) Text(detail, style = KiriTheme.type.numericSmall,
+                                color = if (micRoute == MicRoute.ROUTED) colors.live else colors.inkDim,
+                                maxLines = 1, softWrap = false)
+                        }
                     }
                 }
                 Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
@@ -244,9 +255,18 @@ fun SessionControls(
                     if (!compact) key("Windows", action = onWindows)
                 }
                 // Keep the mic reachable on the cover display, even when the key row scrolls.
+                val routeLabel = when (micRoute) {
+                    MicRoute.OFF -> null
+                    MicRoute.STARTING -> "Starting"
+                    MicRoute.ROUTED -> "Routed"
+                    MicRoute.LOST -> "Route lost"
+                    MicRoute.TIMEOUT -> "No ACK"
+                }
                 key(if (micTransmitting) "Mute" else "Mic",
-                    description = if (micTransmitting) "Mute microphone, phone is sending audio"
-                        else "Start sending microphone audio", action = onMic)
+                    description = if (micTransmitting) "Mute microphone. ${routeLabel.orEmpty()}"
+                        else "Start sending microphone audio", detail = routeLabel, action = onMic)
+                key("Skydive", description = "Toggle Skydive when the microphone is routed",
+                    cobalt = true, action = onSkydive)
                 val overflowInteraction = remember { MutableInteractionSource() }
                 val overflowPressed by overflowInteraction.collectIsPressedAsState()
                 val overflowScale by animateFloatAsState(if (overflowPressed) 0.97f else 1f, tween(120, easing = motion.enter), label = "OverflowPress")

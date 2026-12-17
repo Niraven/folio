@@ -17,16 +17,31 @@ class PcmFrameAccumulatorTest {
     }
     @Test fun partialReadsProduceOnlyWholeTwentyMillisecondFrames() {
         assertEquals(640, KiriAudio.FRAME_BYTES)
-        val frame = PcmFrameAccumulator(KiriAudio.FRAME_BYTES)
-        frame.buffer.fill(1, 0, 100)
-        assertFalse(frame.advance(100))
-        frame.buffer.fill(2, frame.filled, frame.filled + 540)
-        assertTrue(frame.advance(540))
+        val frame = PcmFrameAccumulator(320)
+        frame.samples.fill(0x1234, 0, 50)
+        assertFalse(frame.advance(50))
+        frame.samples.fill(-2, frame.filled, frame.filled + 270)
+        assertTrue(frame.advance(270))
         assertEquals(0, frame.remaining)
-        assertEquals(1, frame.buffer[99].toInt())
-        assertEquals(2, frame.buffer[100].toInt())
+        val payload = requireNotNull(frame.encode())
+        assertEquals(KiriAudio.FRAME_BYTES, payload.size)
+        assertArrayEquals(byteArrayOf(0x34, 0x12, -2, -1), payload.copyOfRange(98, 102))
         frame.reset()
-        assertEquals(640, frame.remaining)
-        assertTrue(frame.advance(640))
+        assertEquals(320, frame.remaining)
+        assertTrue(frame.advance(320))
+    }
+
+    @Test fun onlyTwoSecondsOfDigitalZerosStopCapture() {
+        val frame = PcmFrameAccumulator(320)
+        fun next(sample: Short): ByteArray? {
+            frame.samples[0] = sample
+            assertTrue(frame.advance(320))
+            return frame.encode().also { frame.reset() }
+        }
+        val silentFrames = 2_000 / KiriAudio.FRAME_MS
+        repeat(silentFrames - 1) { assertNotNull(next(0)) }
+        assertNotNull(next(1)) // No level threshold: even the quietest sample clears the count.
+        repeat(silentFrames - 1) { assertNotNull(next(0)) }
+        assertNull(next(0))
     }
 }

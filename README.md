@@ -1,19 +1,10 @@
+<img src="assets/folio/folio.png" width="88" height="88" alt="">
+
 # Folio
 
-Control your Mac from an Android phone. Mirror the screen for quick tasks or use a foldable as a second desktop. Tap where you want to click, switch to a trackpad, type, or speak from the phone.
+Control your Mac from an Android phone over Tailscale. Mirror the screen or use a foldable as a second desktop. Tap, type, switch windows and talk through the phone’s microphone.
 
-**Developer preview · macOS 15+ · Android 11+ · Tailscale**
-
-## Speaking from the phone
-
-| Goal | Action | What reaches the Mac |
-| --- | --- | --- |
-| Put words into a text field | Focus the field. Open **Keyboard → Dictate** and speak. | Final text from Android's on-device recognizer. Requires Android 12+ and a compatible offline language model. |
-| Talk to a Mac app | Tap **Mic**, then start the app’s voice control. Tap **Mute** to finish. | Live audio through the Folio microphone bridge. |
-
-Leave the receiving app on **System Default**. Once the phone stream is ready, the bridge switches the Mac input to Folio Microphone. It restores your previous input when the stream ends. With Mac microphone permission, it can mix in the built-in mic. It never switches your speakers.
-
-**Mic is not a record button for another app.** Some apps open a device once and keep it. Start Mic before recording. Mute stops phone audio, but a recording app may keep listening through the previous input.
+**Developer preview · macOS 15+ · Android 11+ · Build from source**
 
 ## First connection
 
@@ -24,6 +15,20 @@ Leave the receiving app on **System Default**. Once the phone stream is ready, t
 
 This is a source release. Each build is paired to a specific address. Do not publish your configured binaries. Rebuild if a peer changes address.
 
+## Voice controls
+
+| Goal | On the phone | What happens |
+| --- | --- | --- |
+| Type a phrase | Focus a Mac text field, then use **Keyboard → Dictate**. | Android sends the final text. Requires Android 12+ and an offline speech model. |
+| Use a Mac voice app | Tap **Mic**. Wait for **Routed**, then start voice capture in the app. | Folio streams the phone mic to the Mac. The app must follow the system input. |
+| Start Skydive | Tap **Skydive**, wait for the voice session to connect, then speak. | Folio enables the mic and sends Control+Space only after the Mac confirms the route. |
+
+For live audio, install the [Mac driver and bridge](macos/README.md#optional-phone-microphone). Leave macOS on its usual microphone and the receiving app on **System Default**. Folio switches the default input while streaming and restores the previous input afterward. It never changes the speakers. With permission, the bridge can mix in the Mac microphone too.
+
+**Routed** confirms the Mac input, not that an app is listening. Configure Control+Space to open Skydive first. If the route is not confirmed within two seconds, Folio cancels the shortcut. Check [troubleshooting](docs/checks.md#troubleshooting) before retrying.
+
+End the voice session before tapping **Mute**. An app that keeps recording may switch back to the Mac microphone.
+
 ## How it works
 
 The Swift host uses ScreenCaptureKit and VideoToolbox. The Android client decodes to a native surface. The optional Swift bridge sends phone audio to a Core Audio virtual input implemented in C. `Kiri` is the internal name of the wire format.
@@ -32,7 +37,7 @@ The Swift host uses ScreenCaptureKit and VideoToolbox. The Android client decode
 | --- | --- |
 | TCP 7710 | Session, keyboard, pointer, window controls and heartbeat |
 | UDP 7713 | Video with packet-loss recovery and Mac audio |
-| UDP 7714 | Phone microphone to the bridge |
+| UDP 7714 | Phone microphone to the bridge; route receipts back to the sending socket |
 
 Folio relies on the private network for encryption and peer identity. It has no separate application login. **Never port-forward it or expose it to an untrusted network.** See [security notes](SECURITY.md).
 

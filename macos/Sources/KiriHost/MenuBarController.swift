@@ -402,6 +402,18 @@ public final class MenuBarController {
     private var popover: NSPopover?
     private var activationObserver: NSObjectProtocol?
     private var screenRecordingAlert: NSAlert?
+    private lazy var runningStatusImage: NSImage? = {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size)
+        for pixels in [18, 36] {
+            guard let url = Bundle.main.url(forResource: "MenuBarTemplate-\(pixels)", withExtension: "png"),
+                  let data = try? Data(contentsOf: url),
+                  let rep = NSBitmapImageRep(data: data) else { return nil }
+            rep.size = size
+            image.addRepresentation(rep)
+        }
+        return image
+    }()
 
     public init() {
         self.model = KiriStatusModel()
@@ -440,7 +452,6 @@ public final class MenuBarController {
             button.target = self
             button.action = #selector(handleStatusItemClick)
             _ = button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.imagePosition = .imageOnly
         }
         statusItem = item
         refreshStatusItemChrome()
@@ -622,15 +633,21 @@ public final class MenuBarController {
             symbolName = model.connection.isLive ? "rectangle.on.rectangle" : "rectangle.slash"
         }
 
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Folio") {
+        let runningImage = model.agent == .running ? runningStatusImage : nil
+        if let image = runningImage ?? NSImage(systemSymbolName: symbolName, accessibilityDescription: "Folio") {
             image.isTemplate = true
+            button.imagePosition = .imageOnly
             button.image = image
             button.title = ""
         } else {
+            button.imagePosition = .noImage
             button.image = nil
             button.title = "Folio"
         }
-        button.toolTip = "\(model.connection.valueText) · \(model.agent.displayLabel)"
+        button.alphaValue = runningImage != nil && !model.connection.isLive ? 0.55 : 1
+        let status = "\(model.connection.valueText) · \(model.agent.displayLabel)"
+        button.toolTip = status
+        button.setAccessibilityLabel("Folio: \(status)")
     }
 
     @objc private func handleStatusItemClick() {

@@ -2,6 +2,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>dev.folio.host</string>
 <key>CFBundleExecutable</key><string>Folio</string>
+<key>CFBundleIconFile</key><string>Folio.icns</string>
 <key>CFBundleName</key><string>Folio</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>

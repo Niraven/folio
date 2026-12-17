@@ -1,5 +1,29 @@
 import Foundation
 
+func sessionPollTests() {
+    let queue = DispatchQueue(label: "test.session.poll")
+    final class Probe: @unchecked Sendable {
+        var found: String? = "verified"
+        var calls = 0
+        func read() -> String? { calls += 1; return found }
+    }
+    let probe = Probe() // Accessed only on queue.
+    let poll = SessionPoll(queue: queue, read: { probe.read() })
+    precondition(poll.current(at: 0) == nil, "must not open before verification")
+    queue.sync { precondition(probe.calls == 1) }
+    precondition(poll.current(at: 1) == "verified")
+    queue.suspend()
+    precondition(poll.current(at: 400_000) == "verified", "refresh must not block reception")
+    precondition(poll.current(at: 499_999) == "verified")
+    precondition(poll.current(at: 500_000) == nil, "stalled refresh must fail closed")
+    queue.resume()
+    queue.sync { precondition(probe.calls == 2); probe.found = nil }
+    precondition(poll.current(at: 500_001) == "verified")
+    precondition(poll.current(at: 800_000) == "verified")
+    queue.sync { precondition(probe.calls == 3) }
+    precondition(poll.current(at: 800_001) == nil, "negative refresh must close immediately")
+}
+
 func routeTests() {
     var live = LiveAudio()
     for i in 0..<4 { live.accept(UInt64(i * 20_000)) }

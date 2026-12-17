@@ -10,9 +10,50 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 
 class MicUplinkTest {
+    @Test fun routeRequiresFreshEchoFromTheCompanionOnThisSocket() {
+        val host = InetAddress.getByName("127.0.0.1")
+        DatagramSocket(InetSocketAddress(host, KiriWire.AUDIO_UP_PORT)).use { bridge ->
+            DatagramSocket().use { wrongPort ->
+                DatagramSocket(InetSocketAddress("127.0.0.2", KiriWire.AUDIO_UP_PORT)).use { wrongIp ->
+                    bridge.soTimeout = 1000
+                    val sequence = AtomicInteger()
+                    MicUplink(host, sequence).use { uplink ->
+                        val timestampUs = 0x1_FEDC_BA98L
+                        assertTrue(uplink.send(ByteArray(640), timestampUs))
+                        val sent = receive(bridge)
+                        val echo = ByteBuffer.allocate(12).putInt(0x464D4131).putInt(1)
+                            .putInt(timestampUs.toInt()).array()
+                        fun ack(source: DatagramSocket, bytes: ByteArray) {
+                            source.send(DatagramPacket(bytes, bytes.size, sent.socketAddress))
+                        }
+                        ack(wrongPort, echo)
+                        ack(wrongIp, echo)
+                        ack(bridge, echo.copyOf(13))
+                        ack(bridge, echo.copyOf().apply { this[0] = 0 })
+                        ack(bridge, echo.copyOf().apply { this[7] = 2 })
+                        ack(bridge, echo.copyOf().apply { this[11] = 0 })
+                        assertFalse(uplink.hasFreshRoute())
+                        ack(bridge, echo)
+                        val deadline = System.nanoTime() + 300_000_000L
+                        while (!uplink.hasFreshRoute() && System.nanoTime() < deadline) Thread.sleep(2)
+                        assertTrue(uplink.hasFreshRoute())
+                        assertFalse(uplink.hasFreshRoute(System.nanoTime() + 1_000_000_000L))
+                        MicUplink(host, sequence).use { next ->
+                            assertTrue(next.send(ByteArray(640), timestampUs))
+                            val nextFrame = receive(bridge)
+                            bridge.send(DatagramPacket(echo, echo.size, nextFrame.socketAddress))
+                            assertFalse(next.hasFreshRoute())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun rejectsFramesTheSwiftReceiverCannotAccept() {
         val host = InetAddress.getByName("127.0.0.1")
         DatagramSocket(InetSocketAddress(host, KiriWire.AUDIO_UP_PORT)).use { receiver ->

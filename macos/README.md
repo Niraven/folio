@@ -34,7 +34,7 @@ The included Android app sends microphone audio on UDP 7714. Build the bridge wi
 
 Run the printed FolioMicBridge executable manually in Terminal as the logged-in user, not with sudo. It polls netstat for a single established TCP 7710 session from the paired phone, binds to that session's local Tailscale IPv4 and checks each datagram's sender. Use one microphone path at a time. Stop the bridge with Control-C. No login item is installed.
 
-With the bridge running, tap the phone mic once. The bridge automatically selects only the default **input** UID `dev.folio.audio.microphone` after five accepted frames spanning at least 80 ms, successful sink startup and a recent render callback. It never sets an output default. Silence is valid audio. Brief jitter can pause the local mix without changing devices. A 500 ms gap in accepted frames or output callbacks, a failed sink or a detected disconnect releases the route. These are polling thresholds, not hard deadlines. A different input selected during transmission is left alone until a fresh transmission (500 ms idle or disconnect). A preselected Folio input is not owned or restored.
+With the bridge running, tap the phone mic once. The bridge automatically selects only the default **input** UID `dev.folio.audio.microphone` after five accepted frames spanning at least 80 ms, successful sink startup and a recent render callback. It never sets an output default. Quiet pauses are valid audio. Android stops sending sustained all-zero frames to avoid holding the input when capture is blocked. Brief jitter can pause the local mix without changing devices. A 500 ms gap in accepted frames or output callbacks, a failed sink or a detected disconnect releases the route. These are polling thresholds, not hard deadlines. A different input selected during transmission is left alone until a fresh transmission (500 ms idle or disconnect). A preselected Folio input is not owned or restored.
 
 The previous UID is journaled atomically under `~/Library/Application Support/dev.folio.micbridge/` before switching. A child waits for pipe closure to recover after process death. Startup also checks the journal if both processes died. Restoration requires Folio still selected and the previous device available. Leave the journal intact and reconnect a missing device while the bridge runs. Core Audio has no atomic compare-and-set; avoid simultaneous changes during a switch.
 
@@ -42,9 +42,22 @@ Optional built-in mix: the same build also signs `FolioMicBridge.app`. From the 
 
     open -W ./FolioMicBridge.app --args --request-microphone
 
-Use `FolioMicBridge.app/Contents/MacOS/FolioMicBridge` instead of the standalone executable for the same permission identity. Do not run both. Ad hoc rebuilds can require new consent. Normal startup never requests access. Without authorization or compatible built-in capture, phone audio works alone. When authorized, a separate input-only AUHAL pins the built-in mic at 48 kHz and mixes it only into Folio while the live gate is open and Folio selected. Any app using that input may hear both sources.
+Use `FolioMicBridge.app/Contents/MacOS/FolioMicBridge` instead of the standalone executable for the same permission identity. Do not run both. Ad hoc rebuilds can require new consent. The bridge does not explicitly request permission during normal startup, but macOS may still prompt while opening the virtual device. An unanswered prompt can leave the phone showing **No ACK**. Resolve it on the Mac, then retry from the phone. The built-in mix requires authorization and compatible hardware. When authorized, a separate input-only AUHAL pins the built-in mic at 48 kHz and mixes it only into Folio while the live gate is open and Folio selected. Any app using that input may hear both sources.
 
-Non-mutating checks from the build directory:
+### Running at login (optional)
+
+The build does not install a login item. For an existing per-user LaunchAgent running the signed bundle, use these keys in its top-level property list dictionary. Do not run a second manual bridge. Back up the plist before editing.
+
+```xml
+<key>ProcessType</key><string>Interactive</string>
+<key>LegacyTimers</key><true/>
+```
+
+The bridge refreshes its TCP session check every 400 ms. A result expires after 500 ms. If a check runs late, the bridge can release the phone input even while audio is arriving. These settings favor timely callbacks over timer batching, at a possible cost to battery life. They do not extend the session timeout or disable peer checks.
+
+After reloading the agent while muted, check `launchctl print gui/$(id -u)/dev.folio.micbridge` (substitute your label). Look for `spawn type = interactive` and `legacy timer behavior`. Test a sustained call, then stop voice and mute. The previous input should return without changing the output. To undo, restore the previous plist and reload it while muted.
+
+### Non-mutating checks from the build directory
 
     ./FolioMicBridge --self-test
     ./FolioMicBridge.app/Contents/MacOS/FolioMicBridge --self-test

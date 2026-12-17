@@ -6,10 +6,11 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Binder
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -17,9 +18,13 @@ import android.util.Log
 import android.view.Surface
 import dev.kiri.audio.PcmFrameAccumulator
 import dev.kiri.audio.MicUplink
+import dev.kiri.audio.MicRoute
 import dev.kiri.audio.PcmPlayback
 import dev.kiri.audio.openPcmPlayback
 import dev.kiri.protocol.*
+import dev.kiri.ui.DeckKey
+import dev.kiri.ui.DeckKeycode
+import dev.kiri.ui.DeckModifier
 import dev.kiri.ui.DeckWire
 import dev.kiri.ui.textKeys
 import dev.kiri.video.LowLatencyVideoDecoder
@@ -63,8 +68,44 @@ data class SessionTelemetry(
     val audioPlaying: Boolean = false,
     val agentState: String = "Idle",
     val windowCount: Int = 0,
-    val frontmostAppName: String = ""
+    val frontmostAppName: String = "",
+    val micError: String? = null,
+    val micRoute: MicRoute = MicRoute.OFF
 )
+
+/** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
+internal class SkydiveRequest {
+    enum class Result { WAIT, FIRE, DROP }
+    private data class Pending(val atNs: Long, val rev: Int, val alreadyRouted: Boolean)
+    private var pending: Pending? = null
+    private var lastTapNs: Long? = null
+
+    fun tap(nowNs: Long, rev: Int, routed: Boolean): Boolean {
+        val repeat = lastTapNs?.let { nowNs - it < 350_000_000L } == true
+        lastTapNs = nowNs
+        if (pending != null || repeat) {
+            cancel()
+            return false
+        }
+        pending = Pending(nowNs, rev, routed)
+        return true
+    }
+
+    fun poll(nowNs: Long, rev: Int, inputReady: Boolean, routed: Boolean): Result {
+        val request = pending ?: return Result.DROP
+        if (rev != request.rev || nowNs - request.atNs >= MicUplink.ROUTE_TIMEOUT_NS ||
+            (request.alreadyRouted && !routed)) {
+            cancel()
+            return Result.DROP
+        }
+        if (!routed || !inputReady) return Result.WAIT
+        cancel()
+        lastTapNs = nowNs
+        return Result.FIRE
+    }
+
+    fun cancel() { pending = null }
+}
 
 internal fun audioLayoutReady(state: SessionTelemetry): Boolean =
     state.connected && state.activeLayoutRev != 0 && state.renderedFrames > 0 &&
@@ -306,7 +347,10 @@ class KiriSessionService : Service() {
     private val audioSeq = AtomicInteger(0)
     @Volatile private var audioRecord: AudioRecord? = null
     private var micUplink: MicUplink? = null
-    private var audioThread: Thread? = null
+    private var micRecordingCallback: AudioManager.AudioRecordingCallback? = null
+    private var micRouteJob: Job? = null
+    private val skydive = SkydiveRequest()
+    private var skydiveJob: Job? = null
 
     private var playback: PcmPlayback? = null
 
@@ -420,6 +464,7 @@ class KiriSessionService : Service() {
     fun measureViewport(req: ResizeRequest) {
         val previousRev = startup.rev
         if (!startup.measure(req)) return
+        cancelSkydive()
         disableSystemAudio(previousRev)
         _telemetry.update { it.copy(activeLayoutRev = startup.rev, decodedLayoutRev = 0) }
         bindDecoder()
@@ -530,98 +575,143 @@ class KiriSessionService : Service() {
         )
     }
 
-    /**
-     * Start microphone uplink as `AUDIO_UP` packets to the companion audio port.
-     * Returns false when there is no live session, no mic hardware, or RECORD_AUDIO is not granted.
-     * Callers own the runtime permission request; this never prompts.
-     */
+    /** Start AUDIO_UP only on a foreground user action. Callers own runtime permission. */
     @Synchronized
-    fun startMicCapture(): Boolean {
-        if (_telemetry.value.micTransmitting) return true
-        val current = link ?: return false
+    fun startMicCapture() {
+        if (audioRecord != null) return
+        val current = link ?: return
+        dismissMicError()
         disableSystemAudio()
-        val minBuf = AudioRecord.getMinBufferSize(
-            KiriAudio.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) return false
-        val bufferBytes = maxOf(minBuf, KiriAudio.FRAME_BYTES * 8)
-
-        val rec = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(KiriAudio.SAMPLE_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(bufferBytes)
-                    .build()
-            } else {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    KiriAudio.SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferBytes
-                )
-            }
-        } catch (_: Throwable) {
-            return false
-        }
-
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            try { rec.release() } catch (_: Throwable) {}
-            return false
-        }
         try {
+            val minBuf = AudioRecord.getMinBufferSize(
+                KiriAudio.SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            check(minBuf > 0)
+            val rec = AudioRecord.Builder()
+                // Use the speech-recognition path instead of the OEM's VoIP processing.
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                .setPrivacySensitive(true)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(KiriAudio.SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf, KiriAudio.FRAME_BYTES * 2))
+                .build()
+            audioRecord = rec
+            check(rec.state == AudioRecord.STATE_INITIALIZED)
+            val callback = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: List<AudioRecordingConfiguration>) {
+                    synchronized(this@KiriSessionService) {
+                        if (audioRecord !== rec) return
+                        if (configs.any { it.clientAudioSessionId == rec.audioSessionId && it.isClientSilenced }) {
+                            stopMicCapture(MIC_SILENCED)
+                        }
+                    }
+                }
+            }
+            micRecordingCallback = callback
+            rec.registerAudioRecordingCallback(mainExecutor, callback)
             rec.startRecording()
-        } catch (_: Throwable) {
-            try { rec.release() } catch (_: Throwable) {}
-            return false
+            check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            if (rec.activeRecordingConfiguration?.isClientSilenced == true) {
+                stopMicCapture(MIC_SILENCED)
+                return
+            }
+            val uplink = MicUplink(current.tcp.inetAddress, audioSeq)
+            micUplink = uplink
+            _telemetry.update { it.copy(micTransmitting = true, micRoute = MicRoute.STARTING) }
+            micRouteJob = scope.launch {
+                while (isActive) {
+                    synchronized(this@KiriSessionService) {
+                        if (micUplink !== uplink) return@launch
+                        _telemetry.update { it.copy(micRoute = uplink.routeState()) }
+                    }
+                    delay(50)
+                }
+            }
+            Thread({ audioPump(rec, current, uplink) }, "kiri-mic-uplink").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+            }.start()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start microphone uplink", e)
+            stopMicCapture("Microphone could not start. Check access and try again.")
         }
-
-        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            runCatching { rec.release() }
-            return false
-        }
-
-        val uplink = try {
-            MicUplink(current.tcp.inetAddress, audioSeq)
-        } catch (_: IOException) {
-            runCatching { rec.stop() }
-            runCatching { rec.release() }
-            return false
-        }
-        micUplink = uplink
-        audioRecord = rec
-        _telemetry.update { it.copy(micTransmitting = true) }
-        val worker = Thread({ audioPump(rec, current, uplink) }, "kiri-mic-uplink").apply {
-            isDaemon = true
-            priority = Thread.MAX_PRIORITY
-        }
-        audioThread = worker
-        worker.start()
-        return true
     }
 
     /** Stop and release the microphone uplink. Idempotent. */
     @Synchronized
-    fun stopMicCapture() {
+    fun stopMicCapture() = stopMicCapture(null)
+
+    private fun stopMicCapture(error: String?) {
+        cancelSkydive()
+        micRouteJob?.cancel()
+        micRouteJob = null
         val rec = audioRecord
         audioRecord = null
         micUplink?.close()
         micUplink = null
-        audioThread = null
+        val callback = micRecordingCallback
+        micRecordingCallback = null
         if (rec != null) {
-            try { rec.stop() } catch (_: Throwable) {}
-            try { rec.release() } catch (_: Throwable) {}
+            if (callback != null) runCatching { rec.unregisterAudioRecordingCallback(callback) }
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
         }
-        _telemetry.update { it.copy(micTransmitting = false) }
+        _telemetry.update { it.copy(micTransmitting = false, micError = error, micRoute = MicRoute.OFF) }
+    }
+
+    @Synchronized
+    internal fun requestSkydive() {
+        val current = link ?: return
+        val uplink = micUplink ?: return
+        val now = System.nanoTime()
+        val revision = startup.rev
+        skydiveJob?.cancel()
+        if (!skydive.tap(now, revision, uplink.hasFreshRoute(now))) return
+        skydiveJob = scope.launch(writer) {
+            while (isActive) {
+                val keys = synchronized(this@KiriSessionService) {
+                    if (!isActive || link !== current || micUplink !== uplink) return@launch
+                    val live = telemetry.value
+                    val at = System.nanoTime()
+                    when (skydive.poll(at, startup.rev, audioLayoutReady(live), uplink.hasFreshRoute(at))) {
+                        SkydiveRequest.Result.DROP -> return@launch
+                        SkydiveRequest.Result.WAIT -> null
+                        SkydiveRequest.Result.FIRE -> {
+                            val (down, up) = DeckKey(DeckKeycode.SPACE, DeckModifier.CTRL).taps().map {
+                                DeckWire.keyFrame(it, revision, seqCounter.incrementAndGet()).encode()
+                            }
+                            down + up
+                        }
+                    }
+                }
+                if (keys != null) {
+                    // Recheck after any wait for the socket writer. Never hold the session lock over TCP.
+                    writeControlBytesNow(current, keys) {
+                        val live = telemetry.value
+                        val at = System.nanoTime()
+                        isActive && live.activeLayoutRev == revision && audioLayoutReady(live) &&
+                            at - now < MicUplink.ROUTE_TIMEOUT_NS && uplink.hasFreshRoute(at)
+                    }
+                    return@launch
+                }
+                delay(40)
+            }
+        }
+    }
+
+    private fun cancelSkydive() {
+        skydive.cancel()
+        skydiveJob?.cancel()
+        skydiveJob = null
+    }
+
+    fun dismissMicError() {
+        _telemetry.update { it.copy(micError = null) }
     }
 
     fun onAppBackgrounded() {
@@ -672,13 +762,15 @@ class KiriSessionService : Service() {
         }
     }
 
-    private fun writeControlNow(current: Link, frame: ControlFrame) {
+    private fun writeControlNow(current: Link, frame: ControlFrame) = writeControlBytesNow(current, frame.encode())
+
+    private fun writeControlBytesNow(current: Link, bytes: ByteArray, allowed: (() -> Boolean)? = null) {
         if (link !== current) return
         try {
             // Heartbeats bypass the writer backlog, never interleave bytes within a frame.
             synchronized(current.out) {
-                if (link !== current) return
-                current.out.write(frame.encode())
+                if (link !== current || allowed?.invoke() == false) return
+                current.out.write(bytes)
                 current.out.flush()
             }
         } catch (e: IOException) {
@@ -892,30 +984,38 @@ class KiriSessionService : Service() {
         }
     }
 
-    /** Capture pump: one 20ms PCM16 frame per datagram-sized AUDIO_UP media packet. */
+    /** Capture clock drives 20 ms PCM16 frames; each fits in one AUDIO_UP datagram. */
     private fun audioPump(rec: AudioRecord, current: Link, uplink: MicUplink) {
-        val frame = PcmFrameAccumulator(KiriAudio.FRAME_BYTES)
+        val frame = PcmFrameAccumulator(KiriAudio.FRAME_BYTES / KiriAudio.BYTES_PER_SAMPLE)
         val maxPartialAgeNs = 2L * KiriAudio.FRAME_MS * 1_000_000L
+        var error = "Microphone capture stopped. Tap Mic to retry."
         while (scope.isActive && audioRecord === rec && link === current) {
-            val read = try { rec.read(frame.buffer, frame.filled, frame.remaining) } catch (_: Throwable) { -1 }
-            if (read < 0) break
+            val read = try {
+                rec.read(frame.samples, frame.filled, frame.remaining, AudioRecord.READ_BLOCKING)
+            } catch (_: RuntimeException) { AudioRecord.ERROR }
+            if (read <= 0) break
             val nowNs = System.nanoTime()
             // A blocking read can outlive the partial frame. Keep only the new samples.
             if (frame.isStale(nowNs, maxPartialAgeNs)) {
-                if (read > 0) frame.buffer.copyInto(frame.buffer, 0, frame.filled, frame.filled + read)
+                frame.samples.copyInto(frame.samples, 0, frame.filled, frame.filled + read)
                 frame.reset()
             }
-            if (read == 0 || !frame.advance(read, nowNs)) continue
-            val sent = synchronized(this) {
-                audioRecord === rec && link === current &&
-                    uplink.send(frame.buffer, nowNs / 1_000L)
+            if (!frame.advance(read, nowNs)) continue
+            val payload = frame.encode()
+            if (payload == null) {
+                error = "No microphone signal. Check Android mic access, then tap Mic to retry."
+                break
             }
-            if (!sent) break
+            // Closing the per-capture socket invalidates sends without waiting on the control writer.
+            if (audioRecord !== rec || link !== current) return
+            if (!uplink.send(payload, nowNs / 1_000L)) {
+                error = "Could not send microphone audio. Tap Mic to retry."
+                break
+            }
             frame.reset()
         }
-        synchronized(this) { if (audioRecord === rec) stopMicCapture() }
+        synchronized(this) { if (audioRecord === rec && link === current) stopMicCapture(error) }
     }
-
 
     /**
      * End the session: the single teardown path for accidental loss, an explicit cancel, a
@@ -971,6 +1071,7 @@ class KiriSessionService : Service() {
 
     private companion object {
         const val TAG = "FolioSession"
+        const val MIC_SILENCED = "Android silenced the microphone. Check mic access or close other recording apps, then tap Mic to retry."
         const val HEARTBEAT_INTERVAL_MS = 200L // matches host 500ms watchdog budget
         const val FPS_IDLE_AFTER_NS = 1_500_000_000L
     }

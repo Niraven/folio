@@ -60,8 +60,21 @@ func socketOpen(_ localIP: String) -> Int32 {
     guard result == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { close(fd); return -1 }
     return fd
 }
+// Confirm only the audio path, never the state of a receiving application.
+// A receipt goes back to the source of a validated packet, not a configured port.
+func routeReceipt(_ packet: MediaPacket) -> [UInt8] {
+    var words = (UInt32(0x464d4131).bigEndian, packet.frameSeq.bigEndian,
+                 UInt32(truncatingIfNeeded: packet.timestampUs).bigEndian)
+    return withUnsafeBytes(of: &words) { Array($0) }
+}
+
 func selfTest() {
+    let probe = MediaPacket(kind: .audioUp, flags: [], layoutRev: 0, frameSeq: 0x0180ff04,
+                            sliceIdx: 0, sliceCount: 1, timestampUs: 0x123456789abc, payload: Data())
+    precondition(routeReceipt(probe) == [70,77,65,49,1,128,255,4,0x56,0x78,0x9a,0xbc])
     routeTests()
+    sessionPollTests()
+    playoutTests()
     let yes = "tcp4 0 0 \(peerIP).7710 \(peerIP).12345 ESTABLISHED"
     precondition(sessionID(yes) == "\(peerIP):\(peerIP).12345")
     precondition(sessionID(yes.replacingOccurrences(of: "ESTABLISHED", with: "CLOSE_WAIT")) == nil)
@@ -73,10 +86,15 @@ func selfTest() {
     precondition(valid(decoded)); var metrics = Metrics(); metrics.add(decoded.payload)
     precondition(metrics.frames == 1 && metrics.nonzero == 1 && metrics.peak == 32767)
     var buffer = MicAudioBuffer(); precondition(buffer.accept(decoded, now: 100)); precondition(!buffer.accept(decoded, now: 101))
-    precondition(buffer.nextSample() > 0); buffer.expire(now: 200_000); precondition(buffer.nextSample() == 0)
+    precondition(buffer.nextSample() == 0)
+    for i in 1...3 {
+        var next = decoded; next.frameSeq += UInt32(i); next.timestampUs += UInt64(i * 20_000)
+        precondition(buffer.accept(next, now: next.timestampUs))
+    }
+    precondition(buffer.nextSample() > 0); buffer.expire(now: 200_101); precondition(buffer.nextSample() == 0)
     let state = MicAudioState(); state.arm(); let token = state.accept(decoded, now: 100).setup!; precondition(state.enable(token))
     var left: Float = 0, right: Float = 0
-    state.render(count: 1, now: 101, left: &left, right: &right); precondition(left > 0 && left == right)
+    state.render(count: 1, now: 101, left: &left, right: &right); precondition(left == 0 && right == 0)
     state.stop(); precondition(!state.isCurrent(token)); left = 0; right = 0
     state.render(count: 1, now: 102, left: &left, right: &right); precondition(left == 0 && right == 0)
     state.arm(); let restarted = state.accept(decoded, now: 100).setup!
@@ -88,6 +106,7 @@ func selfTest() {
     state.render(count: 1, now: 80_100, left: &left, right: &right)
     precondition(!state.ready(80_100))
     state.didStart(restarted)
+    state.render(count: 1, now: 80_100, left: &left, right: &right)
     var mono: Float = 1
     state.capture(&mono, count: 1, now: 80_101)
     state.render(count: 1, now: 80_102, left: &left, right: &right)
@@ -110,7 +129,7 @@ func selfTest() {
     precondition(!state.failed(1_200_099, since: 0) && state.failed(1_200_100, since: 0))
     var bad = decoded; bad.flags = [.hevc]; precondition(!valid(bad)); bad = decoded; bad.payload.removeLast(); precondition(!valid(bad))
     precondition(MediaPacket.decode(Data([1,2,3])) == nil)
-    hostLog("self-test PASS: TCP gate, codec, metrics, malformed packets, replay, expiry, stop/rearm, sink gating, mix, mute, input ownership and recovery; no network or audio devices opened")
+    hostLog("self-test PASS: TCP gate and poll lease, burst playout and refill, codec, metrics, malformed packets, replay, expiry, stop/rearm, sink gating, route receipt, mix, mute, input ownership and recovery; no network or audio devices opened")
 }
 if CommandLine.arguments.dropFirst() == ["--self-test"] { selfTest(); exit(0) }
 if CommandLine.arguments.dropFirst() == ["--request-microphone"], Bundle.main.bundleIdentifier == "dev.folio.micbridge" {
@@ -128,28 +147,29 @@ if CommandLine.arguments.count != 1 { fputs("usage: FolioMicBridge [--self-test 
 var route = try openRoute()
 route.update(false)
 let helper = try watchdog()
-var nextRoute: UInt64 = 0
+var nextRoute: UInt64 = 0, nextReceipt: UInt64 = 0
 var armedAt: UInt64 = 0, retryAt: UInt64 = 0
 
 let sink = MicLoopbackSink()
+let sessionPoll = SessionPoll(read: { autoreleasepool { establishedSession() } })
 var fd: Int32 = -1, session: String? = nil, armed = false
-var lastFrame: UInt64 = 0, nextCheck: UInt64 = 0, metrics = Metrics()
+var lastFrame: UInt64 = 0, bindAt: UInt64 = 0, metrics = Metrics()
 func stopAudio(recovering: Bool = false) {
+    nextReceipt = 0
+    if armed { sink.stop() }
     route.update(false)
     if !recovering { route.suppressed = false; route.baseline = nil; retryAt = 0 }
-    if armed { sink.stop(); armed = false; metrics.report(); metrics = Metrics() }
+    if armed { armed = false; metrics.report(); metrics = Metrics() }
 }
 func closeSession() { stopAudio(); if fd >= 0 { close(fd); fd = -1 }; session = nil }
 hostLog("[FolioMicBridge] waiting for established Folio TCP session")
 while true {
     let now = nowUs()
-    if now >= nextCheck {
-        let found = autoreleasepool { establishedSession() }; nextCheck = nowUs() + 500_000
-        if found != session { closeSession(); session = found }
-        if let session, fd < 0 {
-            fd = socketOpen(String(session.prefix { $0 != ":" }))
-            if fd < 0 { hostLog("[FolioMicBridge] UDP bind failed; retrying") }
-        }
+    let found = sessionPoll.current(at: now)
+    if found != session { closeSession(); session = found }
+    if let session, fd < 0, now >= bindAt {
+        fd = socketOpen(String(session.prefix { $0 != ":" }))
+        if fd < 0 { hostLog("[FolioMicBridge] UDP bind failed; retrying"); bindAt = now + 500_000 }
     }
     if armed && nowUs() - lastFrame >= idleUs { stopAudio() }
     if nowUs() >= nextRoute {
@@ -165,7 +185,10 @@ while true {
     guard fd >= 0, session != nil else { usleep(20_000); continue }
     var bytes = [UInt8](repeating: 0, count: 665); var sender = sockaddr_in(); var len = socklen_t(MemoryLayout<sockaddr_in>.size)
     let count = withUnsafeMutablePointer(to: &sender) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &bytes, bytes.count, 0, $0, &len) } }
-    if count < 0 { if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { closeSession() }; usleep(2_000); continue }
+    if count < 0 {
+        if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR { closeSession(); bindAt = now + 500_000 }
+        usleep(2_000); continue
+    }
     var peer = in_addr(); _ = inet_pton(AF_INET, peerIP, &peer)
     guard sender.sin_family == sa_family_t(AF_INET), sender.sin_addr.s_addr == peer.s_addr, count == 664,
           let packet = MediaPacket.decode(Data(bytes.prefix(Int(count)))), valid(packet) else { continue }
@@ -175,5 +198,20 @@ while true {
         sink.start(); armed = true; armedAt = nowUs(); nextRoute = 0
     }
     let arrival = nowUs()
-    if sink.receive(packet, now: arrival) { lastFrame = arrival; metrics.add(packet.payload) }
+    guard sink.receive(packet, now: arrival) else { continue }
+    lastFrame = arrival
+    metrics.add(packet.payload)
+    // Use the strict gate, not the longer hold used to smooth OS route changes.
+    guard arrival >= nextReceipt, sink.ready(arrival, holding: false), helper.isRunning,
+          route.previous != nil, !route.suppressed else { continue }
+    nextReceipt = arrival + 95_000
+    guard Hardware.current() == folioUID else { continue }
+    let reply = routeReceipt(packet)
+    reply.withUnsafeBytes { data in
+        withUnsafePointer(to: &sender) { addr in
+            addr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = sendto(fd, data.baseAddress, data.count, 0, $0, len)
+            }
+        }
+    }
 }

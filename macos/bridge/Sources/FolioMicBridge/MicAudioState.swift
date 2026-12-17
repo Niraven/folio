@@ -88,10 +88,10 @@ final class MicAudioState: @unchecked Sendable {
     func render(count: Int, now: UInt64, left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>) {
         guard lock.try() else { return }
         defer { lock.unlock() }
-        guard enabled, session else { return }
+        guard enabled, session, started else { return }
         buffer.expire(now: now)
         if count > 0 { live.rendered = now }
-        if !started || !live.ready(now) { consumed = written }
+        if !live.ready(now) { consumed = written }
         if written - consumed > count + 1024 { consumed = written - count }
         for i in 0..<count {
             var sample = buffer.nextSample()

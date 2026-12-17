@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity() {
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         micMessage = if (granted) {
-            "Permission granted. Tap Dictate for text or Mic for audio."
+            "Permission granted. Tap Mic, Skydive, or Dictate again."
         } else {
             "Microphone permission denied. Enable it in Android settings to send audio."
         }
@@ -191,10 +191,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun toggleMic() {
+    private fun toggleMic() = useMic(skydive = false)
+
+    private fun useMic(skydive: Boolean) {
         cancelDictation()
         val svc = session ?: return
-        if (svc.telemetry.value.micTransmitting) {
+        if (!skydive && svc.telemetry.value.micTransmitting) {
             svc.stopMicCapture()
             micMessage = null
         } else if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !svc.telemetry.value.connected) {
@@ -202,7 +204,9 @@ class MainActivity : ComponentActivity() {
         } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
         } else {
-            micMessage = if (svc.startMicCapture()) null else "Microphone could not start. Check access and try again."
+            micMessage = null
+            svc.startMicCapture()
+            if (skydive) svc.requestSkydive()
         }
     }
 
@@ -395,9 +399,13 @@ class MainActivity : ComponentActivity() {
                     telemetry = telemetry,
                     inbound = inbound,
                     defaultHost = BuildConfig.MAC_IP,
-                    micMessage = micMessage,
-                    onDismissMicMessage = { micMessage = null },
+                    micMessage = telemetry.micError ?: micMessage,
+                    onDismissMicMessage = {
+                        micMessage = null
+                        session?.dismissMicError()
+                    },
                     onMic = ::toggleMic,
+                    onSkydive = { useMic(skydive = true) },
                     dictating = recognizer != null,
                     onDictate = ::toggleDictation,
                     onCancelDictation = ::cancelDictation,
@@ -477,6 +485,7 @@ private fun FolioRootScreen(
     micMessage: String?,
     onDismissMicMessage: () -> Unit,
     onMic: () -> Unit,
+    onSkydive: () -> Unit,
     dictating: Boolean,
     onDictate: () -> Unit,
     onCancelDictation: () -> Unit,
@@ -568,6 +577,7 @@ private fun FolioRootScreen(
                         inputMode = inputMode,
                         agentState = telemetry.agentState,
                         micTransmitting = telemetry.micTransmitting,
+                        micRoute = telemetry.micRoute,
                         audioPlaying = telemetry.audioPlaying,
                         onAudio = onAudio,
                         onDisconnect = onCancel,
@@ -579,6 +589,7 @@ private fun FolioRootScreen(
                             }
                         },
                         onMic = onMic,
+                        onSkydive = onSkydive,
                         onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
                         onWindows = { windowsOpen = true },
                         onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },

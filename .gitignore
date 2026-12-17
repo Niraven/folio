@@ -1,0 +1,9 @@
+# Local settings and paired builds
+.DS_Store
+*.apk
+*.aab
+*.app/
+*.dmg
+*.zip
+*.log
+__pycache__/

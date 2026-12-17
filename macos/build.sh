@@ -26,8 +26,9 @@ swift build -c release --product "$target" --disable-dependency-cache
 bin=$(swift build -c release --show-bin-path)
 if [[ $target == KiriHost ]]; then
     artifact=Folio.app
-    mkdir -p Folio.app/Contents/MacOS
+    mkdir -p Folio.app/Contents/{MacOS,Resources}
     cp ../../Info.plist Folio.app/Contents/
+    cp ../../Resources/{Folio.icns,MenuBarTemplate-18.png,MenuBarTemplate-36.png} Folio.app/Contents/Resources/
     plutil -lint Folio.app/Contents/Info.plist
     cp "$bin/$target" Folio.app/Contents/MacOS/Folio
 else
