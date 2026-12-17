@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+*.driver/
+out/
+PhoneConfig.swift
+__pycache__/
+.DS_Store

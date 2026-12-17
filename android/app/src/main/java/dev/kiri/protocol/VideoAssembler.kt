@@ -1,0 +1,182 @@
+package dev.kiri.protocol
+
+data class VideoFrame(
+    val bytes: ByteArray,
+    val rev: Int,
+    val seq: Int,
+    val timestampUs: Long,
+    val flags: Int,
+    val recovered: Boolean
+) {
+    val keyframe get() = flags and MediaFlags.KEYFRAME != 0
+    val hevc get() = flags and MediaFlags.HEVC != 0
+}
+
+/** One UDP reader per connection. Swift increments sequence across layout changes. */
+class VideoAssembler {
+    private class Bucket {
+        var seq = 0
+        var layoutRev = 0
+        var sliceCount = 0
+        var flags = 0
+        var timestampUs = 0L
+        var stride = 0
+        var receivedCount = 0
+        var missingIdxSum = 0
+        var totalSliceBytes = 0
+        var parity: ByteArray? = null
+        var slices: Array<ByteArray?> = arrayOfNulls(INITIAL_SLICE_CAPACITY)
+
+        fun init(packet: MediaPacket) {
+            val count = packet.sliceCount
+            if (slices.size < count) {
+                var newCap = slices.size
+                while (newCap < count) newCap = newCap shl 1
+                slices = arrayOfNulls(minOf(newCap, KiriFec.MAX_SLICES))
+            }
+            seq = packet.frameSeq
+            layoutRev = packet.layoutRev
+            sliceCount = count
+            flags = packet.flags
+            timestampUs = packet.timestampUs
+            stride = 0
+            receivedCount = 0
+            missingIdxSum = count * (count - 1) / 2
+            totalSliceBytes = 0
+            parity = null
+        }
+
+        fun clear() {
+            val count = sliceCount
+            if (slices.size > MAX_RETAINED_SLICE_CAPACITY) {
+                slices = arrayOfNulls(INITIAL_SLICE_CAPACITY)
+            } else if (count > 0) {
+                slices.fill(null, 0, count)
+            }
+            parity = null
+            sliceCount = 0
+            stride = 0
+            receivedCount = 0
+            missingIdxSum = 0
+            totalSliceBytes = 0
+        }
+    }
+
+    private val buckets = Array(MAX_PENDING) { Bucket() }
+    private var activeCount = 0
+    private var hasDelivered = false
+    private var deliveredSeq = 0
+    // Delayed parity and duplicates must not wake a rendered, static desktop.
+    var framesStarted = 0L
+        private set
+    var lost = 0
+        private set
+
+    fun accept(packet: MediaPacket): VideoFrame? {
+        val seq = packet.frameSeq
+        // Signed difference also handles Swift's wrapping UInt32 sequence.
+        if (hasDelivered && seq - deliveredSeq <= 0) return null
+        val count = packet.sliceCount
+        val idx = packet.sliceIdx
+        val payload = packet.payload
+        val size = payload.size
+        val mtu = KiriWire.MAX_UDP_SLICE_PAYLOAD
+        if (count !in 1..KiriFec.MAX_SLICES) return null
+        when (packet.kind) {
+            MediaKind.VIDEO_SLICE -> if (idx !in 0 until count || size !in 1..mtu ||
+                (idx < count - 1 && !KiriFec.validStride(size))) return null
+            MediaKind.VIDEO_FEC_PARITY -> if (count < 2 || idx != count || !KiriFec.validStride(size - 4)) return null
+            else -> return null
+        }
+
+        var slot = -1
+        for (i in 0 until activeCount) {
+            if (buckets[i].seq == seq) {
+                slot = i
+                break
+            }
+        }
+        val bucket = if (slot >= 0) {
+            buckets[slot]
+        } else {
+            framesStarted++
+            if (activeCount == MAX_PENDING) {
+                val evicted = buckets[0]
+                evicted.clear()
+                buckets[0] = buckets[1]
+                buckets[1] = buckets[2]
+                buckets[2] = buckets[3]
+                buckets[3] = evicted
+                activeCount = MAX_PENDING - 1
+                lost++
+            }
+            slot = activeCount++
+            buckets[slot].also { it.init(packet) }
+        }
+        if (bucket.layoutRev != packet.layoutRev || bucket.sliceCount != count ||
+            bucket.flags != packet.flags || bucket.timestampUs != packet.timestampUs) return null
+        val stride = when (idx) {
+            count -> size - 4
+            count - 1 -> 0
+            else -> size
+        }
+        if (stride != 0) {
+            if (bucket.stride != 0 && bucket.stride != stride) return null
+            val tailSlice = bucket.slices[count - 1]
+            if (tailSlice != null && tailSlice.size > stride) return null
+            bucket.stride = stride
+        } else if (bucket.stride != 0 && size > bucket.stride) return null
+
+        if (idx == count) {
+            bucket.parity = payload
+        } else {
+            val prev = bucket.slices[idx]
+            if (prev == null) {
+                bucket.receivedCount++
+                bucket.missingIdxSum -= idx
+                bucket.totalSliceBytes += size
+            } else {
+                bucket.totalSliceBytes += size - prev.size
+            }
+            bucket.slices[idx] = payload
+        }
+
+        val received = bucket.receivedCount
+        val bytes = when {
+            received == count -> KiriFec.reassembleCompleteArray(bucket.slices, count, bucket.totalSliceBytes)
+            received == count - 1 -> {
+                val parity = bucket.parity ?: return null
+                KiriFec.reassembleRecoveredArray(bucket.slices, bucket.missingIdxSum, parity, count) ?: return null
+            }
+            else -> return null
+        }
+
+        val recovered = received < count
+        bucket.clear()
+        var writeIdx = 0
+        for (i in 0 until activeCount) {
+            if (i == slot) continue
+            val b = buckets[i]
+            if (seq - b.seq > 0) {
+                b.clear()
+                lost++
+            } else {
+                if (writeIdx != i) {
+                    buckets[i] = buckets[writeIdx]
+                    buckets[writeIdx] = b
+                }
+                writeIdx++
+            }
+        }
+        activeCount = writeIdx
+        hasDelivered = true
+        deliveredSeq = seq
+        return VideoFrame(bytes, packet.layoutRev, seq, packet.timestampUs, packet.flags, recovered)
+    }
+
+    private companion object {
+        const val MAX_PENDING = 4
+        const val INITIAL_SLICE_CAPACITY = 64
+        const val MAX_RETAINED_SLICE_CAPACITY = 512
+    }
+}

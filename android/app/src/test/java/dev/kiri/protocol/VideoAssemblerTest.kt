@@ -1,0 +1,244 @@
+package dev.kiri.protocol
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.nio.ByteBuffer
+
+class VideoAssemblerTest {
+    @Test fun foldStrideSurvivesAnyMissingSlice() {
+        val width = 1152
+        val parity = java.nio.ByteBuffer.allocate(width + 4).putInt(data.size).array()
+        data.forEachIndexed { i, byte ->
+            val offset = 4 + i % width
+            parity[offset] = (parity[offset].toInt() xor byte.toInt()).toByte()
+        }
+        val wire = packets(12).mapIndexed { i, packet ->
+            packet.copy(payload = if (i == 3) parity else data.copyOfRange(i * width, minOf(data.size, (i + 1) * width)))
+        }
+        for (lost in 0..3) {
+            val assembler = VideoAssembler()
+            val frames = wire.filterIndexed { i, _ -> i != lost }.reversed().mapNotNull(assembler::accept)
+            assertArrayEquals(data, frames.single().bytes)
+        }
+    }
+    private val data = ByteArray(3100) { it.toByte() }
+    private fun packets(seq: Int) = KiriFec.sliceFrame(data, 3, 7, seq, 500L, true)
+
+    @Test fun parityFirstAndLateDuplicatesDeliverExactlyOnce() {
+        val assembler = VideoAssembler()
+        val p = packets(10)
+        val frames = listOf(3, 0, 0, 2, 1, 3, 0, 2).mapNotNull { assembler.accept(p[it]) }
+        assertArrayEquals(data, frames.single().bytes)
+        assertTrue(frames.single().recovered)
+        assertEquals(3, frames.single().flags)
+        assertEquals(1L, assembler.framesStarted)
+    }
+
+    @Test fun mismatchedSlicesAndTruncatedPacketsCannotCompleteAnIdr() {
+        val assembler = VideoAssembler()
+        val p = packets(11)
+        assertNull(assembler.accept(p[0]))
+        assertNull(assembler.accept(p[1].copy(layoutRev = 6)))
+        assertNull(assembler.accept(p[1].copy(payload = byteArrayOf(1))))
+        assertNull(assembler.accept(p[1].copy(sliceIdx = 3)))
+        assertNull(assembler.accept(p[2]))
+        assertArrayEquals(data, assembler.accept(p[1])!!.bytes)
+        assertNull(assembler.accept(p[3]))
+    }
+
+    @Test fun lostAndStaleFramesCannotOverwriteNewerOutputAcrossWrap() {
+        val assembler = VideoAssembler()
+        assembler.accept(packets(-1).first())
+        assertEquals(0, packets(0).mapNotNull(assembler::accept).single().seq)
+        assertTrue(packets(-1).mapNotNull(assembler::accept).isEmpty())
+        assertEquals(1, assembler.lost)
+    }
+
+    private fun sliceWithStride(frame: ByteArray, stride: Int, seq: Int, includeParity: Boolean = true): List<MediaPacket> {
+        val total = maxOf(1, (frame.size + stride - 1) / stride)
+        val out = ArrayList<MediaPacket>(total + if (includeParity && total >= 2) 1 else 0)
+        val parity = if (includeParity && total >= 2) ByteBuffer.allocate(stride + 4).putInt(frame.size).array() else null
+        for (i in 0 until total) {
+            val start = i * stride
+            val end = minOf(start + stride, frame.size)
+            val chunk = frame.copyOfRange(start, end)
+            if (parity != null) {
+                for (j in chunk.indices) {
+                    parity[4 + j] = (parity[4 + j].toInt() xor chunk[j].toInt()).toByte()
+                }
+            }
+            out.add(MediaPacket(MediaKind.VIDEO_SLICE, MediaFlags.HEVC, 2, seq, i, total, seq * 8333L, chunk))
+        }
+        if (parity != null) {
+            out.add(MediaPacket(MediaKind.VIDEO_FEC_PARITY, MediaFlags.HEVC, 2, seq, total, total, seq * 8333L, parity))
+        }
+        return out
+    }
+
+    @Test fun interleavedReorderedFramesPreserveNewerPendingAndCountLost() {
+        val assembler = VideoAssembler()
+        val f1 = ByteArray(4500) { (it * 3 + 1).toByte() }
+        val f2 = ByteArray(4500) { (it * 5 + 2).toByte() }
+        val f3 = ByteArray(4500) { (it * 7 + 3).toByte() }
+        val p1 = KiriFec.sliceFrame(f1, MediaFlags.HEVC, 1, 100, 1000L, true)
+        val p2 = KiriFec.sliceFrame(f2, MediaFlags.HEVC, 1, 101, 2000L, true)
+        val p3 = KiriFec.sliceFrame(f3, MediaFlags.HEVC, 1, 102, 3000L, true)
+
+        // Start seq 100, 101, 102 interleaved out-of-order.
+        assertNull(assembler.accept(p1[0]))
+        assertNull(assembler.accept(p3[2]))
+        assertNull(assembler.accept(p2[3]))
+        assertNull(assembler.accept(p3[0]))
+        assertNull(assembler.accept(p2[1]))
+        assertNull(assembler.accept(p2[0]))
+        // Complete seq 101 via parity (missing slice 2); seq 100 must be pruned as lost, seq 102 must survive.
+        val delivered2 = assembler.accept(p2[4])
+        assertNotNull(delivered2)
+        assertEquals(101, delivered2!!.seq)
+        assertTrue(delivered2.recovered)
+        assertArrayEquals(f2, delivered2.bytes)
+        assertEquals(1, assembler.lost)
+
+        // Late packets for pruned seq 100 are ignored.
+        assertNull(assembler.accept(p1[1]))
+        assertNull(assembler.accept(p1[2]))
+
+        // Remaining slices complete seq 102 in reverse order.
+        assertNull(assembler.accept(p3[3]))
+        val delivered3 = assembler.accept(p3[1])
+        assertNotNull(delivered3)
+        assertEquals(102, delivered3!!.seq)
+        assertFalse(delivered3.recovered)
+        assertArrayEquals(f3, delivered3.bytes)
+        assertEquals(1, assembler.lost)
+        assertEquals(3L, assembler.framesStarted)
+    }
+
+    @Test fun pendingOverflowEvictsOldestInsertedFrame() {
+        val assembler = VideoAssembler()
+        val frames = (1..5).map { seq ->
+            val payload = ByteArray(3000) { (it + seq).toByte() }
+            payload to KiriFec.sliceFrame(payload, MediaFlags.HEVC, 1, seq, seq * 1000L, true)
+        }
+        // Insert first slice of seq 1..4 (fills pending window of 4), then seq 5 evicts seq 1.
+        for ((_, pkts) in frames) {
+            assertNull(assembler.accept(pkts[0]))
+        }
+        assertEquals(1, assembler.lost)
+        assertEquals(5L, assembler.framesStarted)
+
+        // seq 2 is still in pending and can complete cleanly without extra loss.
+        val (f2, p2) = frames[1]
+        assertNull(assembler.accept(p2[1]))
+        val delivered = assembler.accept(p2[2])
+        assertNotNull(delivered)
+        assertEquals(2, delivered!!.seq)
+        assertArrayEquals(f2, delivered.bytes)
+        assertEquals(1, assembler.lost)
+    }
+
+    @Test fun duplicateSlicesBeforeCompletionDoNotCorruptReassembly() {
+        val assembler = VideoAssembler()
+        val frame = ByteArray(4100) { (it * 11 + 5).toByte() }
+        val pkts = KiriFec.sliceFrame(frame, MediaFlags.HEVC, 1, 20, 9000L, true) // 4 data + 1 parity
+        // Send heavy duplicates of slice 0, tail slice 3, and parity before final slice 1 arrives (slice 2 dropped).
+        for (idx in listOf(0, 0, 3, 3, 4, 4, 0, 3)) {
+            assertNull(assembler.accept(pkts[idx]))
+        }
+        val out = assembler.accept(pkts[1])
+        assertNotNull(out)
+        assertTrue(out!!.recovered)
+        assertArrayEquals(frame, out.bytes)
+        assertEquals(1L, assembler.framesStarted)
+        assertEquals(0, assembler.lost)
+    }
+
+    @Test fun multiSliceLossCannotCompleteAndCountsAsLostWhenSuperseded() {
+        val assembler = VideoAssembler()
+        val f1 = ByteArray(5500) { (it * 7).toByte() }
+        val f2 = ByteArray(2800) { (it * 9).toByte() }
+        val p1 = KiriFec.sliceFrame(f1, MediaFlags.HEVC, 1, 50, 100L, true) // 5 data + 1 parity
+        val p2 = KiriFec.sliceFrame(f2, MediaFlags.HEVC, 1, 51, 200L, true) // 3 data + 1 parity
+
+        // Drop slices 1 and 3 from seq 50; even with parity, it must never emit.
+        for (idx in listOf(0, 2, 4, 5)) {
+            assertNull(assembler.accept(p1[idx]))
+        }
+        val delivered = p2.mapNotNull(assembler::accept).single()
+        assertEquals(51, delivered.seq)
+        assertArrayEquals(f2, delivered.bytes)
+        assertEquals(1, assembler.lost)
+    }
+
+    @Test fun malformedParityDoesNotPoisonBucketForSubsequentRealSlice() {
+        val assembler = VideoAssembler()
+        val frame = ByteArray(3000) { (it * 13).toByte() }
+        val pkts = KiriFec.sliceFrame(frame, MediaFlags.HEVC, 1, 60, 600L, true) // 3 data + 1 parity
+        val badParity = pkts[3].copy(payload = ByteArray(KiriWire.MAX_UDP_SLICE_PAYLOAD + 4)) // origLen == 0
+
+        assertNull(assembler.accept(pkts[0]))
+        assertNull(assembler.accept(pkts[2]))
+        assertNull(assembler.accept(badParity))
+        val delivered = assembler.accept(pkts[1])
+        assertNotNull(delivered)
+        assertFalse(delivered!!.recovered)
+        assertArrayEquals(frame, delivered.bytes)
+    }
+
+    @Test fun singleByteTailAndExactStrideTailRecoverForBothStrides() {
+        for (stride in intArrayOf(1152, KiriWire.MAX_UDP_SLICE_PAYLOAD)) {
+            for (frameLen in intArrayOf(stride * 2 + 1, stride * 3)) {
+                val frame = ByteArray(frameLen) { ((it * 29 + 7) and 0xFF).toByte() }
+                val wire = sliceWithStride(frame, stride, seq = 70 + frameLen)
+                val dataCount = wire.size - 1
+                for (dropIdx in 0 until dataCount) {
+                    val assembler = VideoAssembler()
+                    val delivered = wire.filterIndexed { i, _ -> i != dropIdx }
+                        .reversed()
+                        .mapNotNull(assembler::accept)
+                        .single()
+                    assertTrue("Expected FEC recovery for stride=$stride len=$frameLen drop=$dropIdx", delivered.recovered)
+                    assertArrayEquals("Mismatch for stride=$stride len=$frameLen drop=$dropIdx", frame, delivered.bytes)
+                }
+            }
+        }
+    }
+
+    @Test fun recoveryDoesNotMutateParityAndReturnsOwnedOutput() {
+        val frame = ByteArray(8000) { (it * 37 + 11).toByte() }
+        val packets = KiriFec.sliceFrame(frame, MediaFlags.HEVC, 1, 80, 100L, true)
+        val parity = packets.last().payload
+        val originalParity = parity.copyOf()
+        for (missing in 0 until packets.lastIndex) {
+            val assembler = VideoAssembler()
+            val result = packets.filterIndexed { index, _ -> index != missing }
+                .reversed().mapNotNull(assembler::accept).single()
+            assertTrue(result.recovered)
+            assertArrayEquals(frame, result.bytes)
+            assertArrayEquals(originalParity, parity)
+            result.bytes[0] = (result.bytes[0].toInt() xor 0xff).toByte()
+            assertArrayEquals(originalParity, parity)
+        }
+    }
+
+    @Test fun singleSliceFrameDeliversOwnedCopyAndRejectsOversizedTail() {
+        val assembler = VideoAssembler()
+        val payload = ByteArray(100) { it.toByte() }
+        val single = MediaPacket(MediaKind.VIDEO_SLICE, MediaFlags.HEVC, 1, 1, 0, 1, 10L, payload)
+        val delivered = assembler.accept(single)!!
+        assertFalse(delivered.recovered)
+        payload[0] = 0x7F
+        assertEquals(0.toByte(), delivered.bytes[0])
+
+        // Oversized tail (> 1152) must be rejected whether arriving before or after a 1152-stride slice.
+        val a1 = VideoAssembler()
+        val full1152 = MediaPacket(MediaKind.VIDEO_SLICE, MediaFlags.HEVC, 1, 2, 0, 2, 20L, ByteArray(1152))
+        val badTail = MediaPacket(MediaKind.VIDEO_SLICE, MediaFlags.HEVC, 1, 2, 1, 2, 20L, ByteArray(1153))
+        assertNull(a1.accept(full1152))
+        assertNull(a1.accept(badTail))
+
+        val a2 = VideoAssembler()
+        assertNull(a2.accept(badTail))
+        assertNull(a2.accept(full1152))
+    }
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.folio.host</string>
+<key>CFBundleExecutable</key><string>Folio</string>
+<key>CFBundleName</key><string>Folio</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSUIElement</key><true/>
+<key>NSScreenCaptureUsageDescription</key><string>Stream your selected display and optional system audio to your paired phone.</string>
+<key>NSAudioCaptureUsageDescription</key><string>Share system audio with your paired phone when enabled.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Connect to your paired phone over Tailscale.</string>
+</dict></plist>
