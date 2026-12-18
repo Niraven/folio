@@ -26,8 +26,19 @@ import kotlin.math.hypot
  *   - 2-finger pan / tap / pinch: scroll / right-click / zoom.
  */
 internal class SurfaceTouchController(
-    private val sink: (PointerEvent) -> Unit
+    private val sink: (PointerEvent) -> Unit,
+    private val coordMapper: (x: Float, y: Float, w: Float, h: Float) -> Pair<Float, Float> = { x, y, w, h ->
+        (x / w).coerceIn(0f, 1f) to (y / h).coerceIn(0f, 1f)
+    },
+    private val isZoomed: () -> Boolean = { false },
+    private val onViewportGesture: ((scaleFactor: Float, focusX: Float, focusY: Float, panDx: Float, panDy: Float) -> Unit)? = null,
+    private val density: Float = 1f
 ) {
+    private val d = density.coerceAtLeast(1f)
+    private val directSlop = 8f * d
+    private val trackpadTapSlop = 8f * d
+    private val twoFingerScrollSlop = 8f * d
+    private val localPinchTrigger = 14f * d
     enum class Action { DOWN, POINTER_DOWN, MOVE, POINTER_UP, UP, CANCEL }
 
     data class TouchPoint(val id: Int, val x: Float, val y: Float)
@@ -57,6 +68,8 @@ internal class SurfaceTouchController(
     private var startY = 0f
     private var lastX = 0f
     private var lastY = 0f
+    private var lastW = 1f
+    private var lastH = 1f
     private var downTimeMs = 0L
     private var lastTapUpMs = 0L
     private var movedBeyondSlop = false
@@ -101,6 +114,8 @@ internal class SurfaceTouchController(
     ) {
         val w = width.coerceAtLeast(1).toFloat()
         val h = height.coerceAtLeast(1).toFloat()
+        lastW = w
+        lastH = h
 
         when (action) {
             Action.CANCEL -> cancel()
@@ -143,7 +158,7 @@ internal class SurfaceTouchController(
                     Gesture.DIRECT_PENDING -> {
                         val p = points.find { it.id == primaryId } ?: points.firstOrNull() ?: return
                         val dist = hypot((p.x - startX).toDouble(), (p.y - startY).toDouble()).toFloat()
-                        if (dist >= DIRECT_SLOP_PX) {
+                        if (dist >= directSlop) {
                             gesture = Gesture.DIRECT_DRAG
                             movedBeyondSlop = true
                             val sx = normX(startX, w)
@@ -168,7 +183,7 @@ internal class SurfaceTouchController(
                         val dx = p.x - lastX
                         val dy = p.y - lastY
                         val totalDist = hypot((p.x - startX).toDouble(), (p.y - startY).toDouble()).toFloat()
-                        if (totalDist >= TRACKPAD_TAP_SLOP_PX) movedBeyondSlop = true
+                        if (totalDist >= trackpadTapSlop) movedBeyondSlop = true
                         if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
                             val gain = trackpadGain(hypot(dx.toDouble(), dy.toDouble()).toFloat())
                             emit(PointerEvent(PointerKind.MOVE_RELATIVE, 0f, 0f, dx = dx * gain, dy = dy * gain))
@@ -276,27 +291,52 @@ internal class SurfaceTouchController(
         val midX = (a.x + b.x) * 0.5f
         val midY = (a.y + b.y) * 0.5f
         val span = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
-
-        val spanDelta = span - twoFingerLastPinchSpan
-        if (!twoFingerScrolled && abs(span - twoFingerStartSpan) >= PINCH_TRIGGER_PX) {
-            twoFingerPinched = true
-        }
-        if (twoFingerPinched && abs(spanDelta) >= PINCH_STEP_PX && (timeMs - lastPinchEmitMs) >= PINCH_THROTTLE_MS) {
-            val pinchDy = if (spanDelta > 0f) 1f else -1f
-            if (mode == SurfaceInputMode.DIRECT) {
-                emit(PointerEvent(PointerKind.PINCH, normX(midX, w), normY(midY, h), dy = pinchDy))
-            } else {
-                emit(atCursor(PointerKind.PINCH, dy = pinchDy))
-            }
-            twoFingerLastPinchSpan = span
-            lastPinchEmitMs = timeMs
-            return
-        }
-
         val dx = midX - twoFingerLastMidX
         val dy = midY - twoFingerLastMidY
+
+        if (onViewportGesture != null) {
+            if (!twoFingerScrolled && abs(span - twoFingerStartSpan) >= localPinchTrigger) {
+                twoFingerPinched = true
+            }
+            if (twoFingerPinched) {
+                val scaleFactor = if (twoFingerLastPinchSpan > 1f) span / twoFingerLastPinchSpan else 1f
+                onViewportGesture.invoke(scaleFactor, midX, midY, dx, dy)
+                twoFingerLastPinchSpan = span
+                twoFingerLastMidX = midX
+                twoFingerLastMidY = midY
+                return
+            }
+            val totalPan = hypot((midX - twoFingerMidX).toDouble(), (midY - twoFingerMidY).toDouble()).toFloat()
+            if (mode == SurfaceInputMode.DIRECT && isZoomed() && totalPan >= twoFingerScrollSlop) {
+                twoFingerScrolled = true
+                if (abs(dx) >= 0.25f || abs(dy) >= 0.25f) {
+                    onViewportGesture.invoke(1f, midX, midY, dx, dy)
+                    twoFingerLastMidX = midX
+                    twoFingerLastMidY = midY
+                    twoFingerLastPinchSpan = span
+                }
+                return
+            }
+        } else {
+            val spanDelta = span - twoFingerLastPinchSpan
+            if (!twoFingerScrolled && abs(span - twoFingerStartSpan) >= PINCH_TRIGGER_PX) {
+                twoFingerPinched = true
+            }
+            if (twoFingerPinched && abs(spanDelta) >= PINCH_STEP_PX && (timeMs - lastPinchEmitMs) >= PINCH_THROTTLE_MS) {
+                val pinchDy = if (spanDelta > 0f) 1f else -1f
+                if (mode == SurfaceInputMode.DIRECT) {
+                    emit(PointerEvent(PointerKind.PINCH, normX(midX, w), normY(midY, h), dy = pinchDy))
+                } else {
+                    emit(atCursor(PointerKind.PINCH, dy = pinchDy))
+                }
+                twoFingerLastPinchSpan = span
+                lastPinchEmitMs = timeMs
+                return
+            }
+        }
+
         val totalPan = hypot((midX - twoFingerMidX).toDouble(), (midY - twoFingerMidY).toDouble()).toFloat()
-        if (totalPan >= TWO_FINGER_SCROLL_SLOP_PX) {
+        if (totalPan >= twoFingerScrollSlop) {
             twoFingerScrolled = true
         }
         if (twoFingerScrolled && (abs(dx) >= 0.5f || abs(dy) >= 0.5f)) {
@@ -326,8 +366,8 @@ internal class SurfaceTouchController(
         twoFingerPinched = false
     }
 
-    private fun normX(x: Float, w: Float): Float = (x / w).coerceIn(0f, 1f)
-    private fun normY(y: Float, h: Float): Float = (y / h).coerceIn(0f, 1f)
+    private fun normX(x: Float, w: Float): Float = coordMapper(x, lastY, w, lastH).first
+    private fun normY(y: Float, h: Float): Float = coordMapper(lastX, y, lastW, h).second
 
     // In TRACKPAD mode, (-1f, -1f) tells the host to act at the live Mac cursor without warping.
     private fun atCursor(kind: PointerKind, dx: Float = 0f, dy: Float = 0f): PointerEvent =
@@ -347,16 +387,14 @@ internal class SurfaceTouchController(
 
     private fun trackpadGain(speedPx: Float): Float {
         // Smooth macOS-like acceleration: precise at micro-speeds, brisk across wide displays.
-        val t = ((speedPx - 1.5f) / 26f).coerceIn(0f, 1f)
+        val dp = speedPx / d
+        val t = ((dp - 0.8f) / 10f).coerceIn(0f, 1f)
         val smooth = t * t * (3f - 2f * t)
-        return 0.55f + smooth * 1.25f
+        return 0.65f + smooth * 1.45f
     }
 
     private companion object {
         const val CURRENT_CURSOR = -1f
-        const val DIRECT_SLOP_PX = 10f
-        const val TRACKPAD_TAP_SLOP_PX = 12f
-        const val TWO_FINGER_SCROLL_SLOP_PX = 12f
         const val PINCH_TRIGGER_PX = 42f
         const val PINCH_STEP_PX = 36f
         const val PINCH_THROTTLE_MS = 120L

@@ -1,4 +1,5 @@
 import Foundation
+import ApplicationServices
 import CoreGraphics
 import KiriProtocol
 
@@ -108,6 +109,11 @@ public final class InputInjector: @unchecked Sendable {
 
     private var displayBounds: CGRect = .zero
     private var currentCursor: CGPoint = .zero
+    private var lastRelativeMoveTime: TimeInterval = 0
+    private var scrollRemX: Double = 0
+    private var scrollRemY: Double = 0
+    private var lastScrollTime: TimeInterval = 0
+    private var loggedMissingAccessibility = false
     private var lastLeftDown: (owner: InputOwner, time: TimeInterval, point: CGPoint, count: Int64)?
     private var layoutRev: UInt32 = 0
     private var pauseCause: AgentPauseCause?
@@ -344,6 +350,10 @@ public final class InputInjector: @unchecked Sendable {
 
     private func releaseAllLocked() {
         lastLeftDown = nil
+        lastRelativeMoveTime = 0
+        scrollRemX = 0
+        scrollRemY = 0
+        lastScrollTime = 0
         let buttons = humanButtons.union(agentButtons)
         let keys = humanKeys.union(agentKeys)
         humanButtons.removeAll()
@@ -388,17 +398,23 @@ public final class InputInjector: @unchecked Sendable {
         activeFlags = flags
 
         let explicit = ev.xNorm >= 0 && ev.yNorm >= 0
+        let maxX = max(b.minX, b.maxX - 1)
+        let maxY = max(b.minY, b.maxY - 1)
         let point: CGPoint
         if ev.kind == .moveRelative {
-            let start = trackpadCursorLocked()
-            let nx = min(b.maxX - 1, max(b.minX, start.x + CGFloat(ev.dx)))
-            let ny = min(b.maxY - 1, max(b.minY, start.y + CGFloat(ev.dy)))
+            let now = ProcessInfo.processInfo.systemUptime
+            let start = (now - lastRelativeMoveTime > 0.12) ? trackpadCursorLocked() : currentCursor
+            lastRelativeMoveTime = now
+            let nx = min(maxX, max(b.minX, start.x + CGFloat(ev.dx)))
+            let ny = min(maxY, max(b.minY, start.y + CGFloat(ev.dy)))
             point = CGPoint(x: nx, y: ny)
         } else if !explicit {
             point = trackpadCursorLocked()
         } else {
-            let nx = b.minX + CGFloat(max(0, min(1, ev.xNorm))) * b.width
-            let ny = b.minY + CGFloat(max(0, min(1, ev.yNorm))) * b.height
+            let rawX = b.minX + CGFloat(max(0, min(1, ev.xNorm))) * b.width
+            let rawY = b.minY + CGFloat(max(0, min(1, ev.yNorm))) * b.height
+            let nx = min(maxX, max(b.minX, rawX))
+            let ny = min(maxY, max(b.minY, rawY))
             point = CGPoint(x: nx, y: ny)
         }
         if explicit && (ev.kind == .leftDown || ev.kind == .rightDown),
@@ -409,12 +425,29 @@ public final class InputInjector: @unchecked Sendable {
 
         switch ev.kind {
         case .moveAbsolute, .moveRelative:
-            let dragging = humanButtons.contains(.left) || agentButtons.contains(.left)
+            let leftDragging = humanButtons.contains(.left) || agentButtons.contains(.left)
+            let rightDragging = humanButtons.contains(.right) || agentButtons.contains(.right)
+            let moveType: CGEventType
+            let moveButton: CGMouseButton
+            if leftDragging {
+                moveType = .leftMouseDragged
+                moveButton = .left
+            } else if rightDragging {
+                moveType = .rightMouseDragged
+                moveButton = .right
+            } else {
+                moveType = .mouseMoved
+                moveButton = .left
+            }
+            let dxInt: Int64 = ev.kind == .moveRelative ? Int64(ev.dx.rounded()) : 0
+            let dyInt: Int64 = ev.kind == .moveRelative ? Int64(ev.dy.rounded()) : 0
             postMouse(
-                type: dragging ? .leftMouseDragged : .mouseMoved,
+                type: moveType,
                 at: point,
-                button: .left,
-                flags: flags
+                button: moveButton,
+                flags: flags,
+                deltaX: dxInt,
+                deltaY: dyInt
             )
         case .leftDown:
             let now = ProcessInfo.processInfo.systemUptime
@@ -438,13 +471,27 @@ public final class InputInjector: @unchecked Sendable {
             setButtonLocked(.right, down: false, owner: origin)
             postMouse(type: .rightMouseUp, at: point, button: .right, flags: flags, clickState: clickState)
         case .scroll:
-            // Pixel-accurate continuous scroll (trackpad feel, not chunky wheel lines)
+            // Sub-pixel accumulated continuous scroll (trackpad feel, not chunky wheel lines)
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastScrollTime > 0.25 {
+                scrollRemX = 0
+                scrollRemY = 0
+            }
+            lastScrollTime = now
+            scrollRemX += Double(ev.dx)
+            scrollRemY += Double(ev.dy)
+            let ix = Int32(scrollRemX)
+            let iy = Int32(scrollRemY)
+            scrollRemX -= Double(ix)
+            scrollRemY -= Double(iy)
+            guard ix != 0 || iy != 0 else { return }
+            warnAccessibilityIfNeededLocked()
             if let sc = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .pixel,
                 wheelCount: 2,
-                wheel1: Int32(ev.dy),
-                wheel2: Int32(ev.dx),
+                wheel1: iy,
+                wheel2: ix,
                 wheel3: 0
             ) {
                 sc.flags = flags
@@ -466,13 +513,26 @@ public final class InputInjector: @unchecked Sendable {
         utf8Text: String?,
         origin: InputOwner
     ) {
+        warnAccessibilityIfNeededLocked()
         let flags = Self.mapModifiers(modifiers)
         let cgKey = CGKeyCode(keycode)
         activeFlags = flags
+        let synthesizeModifierFlags = modifiers != 0
+            && !Self.modifierKeyCodes.contains(cgKey)
+            && humanKeys.isDisjoint(with: Self.modifierKeyCodes)
+        let synthMods = synthesizeModifierFlags ? Self.syntheticModifiers(for: modifiers) : []
+
         if isDown {
             switch origin {
             case .human: humanKeys.insert(cgKey)
             case .agent: agentKeys.insert(cgKey)
+            }
+            if !synthMods.isEmpty {
+                var accumRaw: UInt64 = 0
+                for mod in synthMods {
+                    accumRaw |= mod.flag.rawValue | mod.deviceMask
+                    postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: accumRaw))
+                }
             }
         } else {
             // A physical key up clears the key regardless of which owner pressed it.
@@ -480,12 +540,38 @@ public final class InputInjector: @unchecked Sendable {
             agentKeys.remove(cgKey)
         }
         guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: cgKey, keyDown: isDown) else { return }
-        ev.flags = flags
+        if !synthMods.isEmpty {
+            let devBits = synthMods.reduce(UInt64(0)) { $0 | $1.deviceMask }
+            ev.flags = CGEventFlags(rawValue: flags.rawValue | devBits)
+        } else {
+            ev.flags = flags
+        }
         if let text = utf8Text, !text.isEmpty, isDown {
             let utf16 = Array(text.utf16)
             ev.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
         }
         ev.post(tap: .cgSessionEventTap)
+
+        if !isDown, !synthMods.isEmpty {
+            var remainingRaw = synthMods.reduce(UInt64(0)) { $0 | $1.flag.rawValue | $1.deviceMask }
+            for mod in synthMods.reversed() {
+                remainingRaw &= ~(mod.flag.rawValue | mod.deviceMask)
+                postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: remainingRaw))
+            }
+        }
+    }
+
+    private func postFlagsChanged(virtualKey: CGKeyCode, flags: CGEventFlags) {
+        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false) else { return }
+        ev.type = .flagsChanged
+        ev.flags = flags
+        ev.post(tap: .cgSessionEventTap)
+    }
+
+    private func warnAccessibilityIfNeededLocked() {
+        guard !loggedMissingAccessibility, !AXIsProcessTrusted() else { return }
+        loggedMissingAccessibility = true
+        hostLog("[KiriHost] Accessibility permission missing — macOS is dropping remote input")
     }
 
     private func postMouse(
@@ -493,8 +579,11 @@ public final class InputInjector: @unchecked Sendable {
         at point: CGPoint,
         button: CGMouseButton,
         flags: CGEventFlags,
-        clickState: Int64 = 0
+        clickState: Int64 = 0,
+        deltaX: Int64 = 0,
+        deltaY: Int64 = 0
     ) {
+        warnAccessibilityIfNeededLocked()
         guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return
         }
@@ -502,7 +591,24 @@ public final class InputInjector: @unchecked Sendable {
         if clickState > 0 {
             ev.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
+        if deltaX != 0 {
+            ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX)
+        }
+        if deltaY != 0 {
+            ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY)
+        }
         ev.post(tap: .cgSessionEventTap)
+    }
+
+    private static let modifierKeyCodes: Set<CGKeyCode> = [54, 55, 56, 58, 59, 60, 61, 62]
+
+    private static func syntheticModifiers(for mask: UInt16) -> [(keyCode: CGKeyCode, flag: CGEventFlags, deviceMask: UInt64)] {
+        var list: [(CGKeyCode, CGEventFlags, UInt64)] = []
+        if (mask & (1 << 2)) != 0 { list.append((59, .maskControl, 0x00000001)) }
+        if (mask & (1 << 3)) != 0 { list.append((56, .maskShift, 0x00000002)) }
+        if (mask & (1 << 1)) != 0 { list.append((58, .maskAlternate, 0x00000020)) }
+        if (mask & (1 << 0)) != 0 { list.append((55, .maskCommand, 0x00000008)) }
+        return list
     }
 
     private static func humanKind(for kind: PointerKind) -> HumanInputKind {

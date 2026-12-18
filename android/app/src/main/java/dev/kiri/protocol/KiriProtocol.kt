@@ -36,6 +36,7 @@ enum class ControlType(val code: Byte) {
     AGENT_PAUSE(0x41),
     AGENT_STOP(0x42),
     AGENT_STOP_ACK(0x43),
+    CLIPBOARD_SYNC(0x50),
     SYSTEM_AUDIO_ENABLE(0x70);
 
     companion object {
@@ -56,6 +57,7 @@ enum class ControlType(val code: Byte) {
             0x41 -> AGENT_PAUSE
             0x42 -> AGENT_STOP
             0x43 -> AGENT_STOP_ACK
+            0x50 -> CLIPBOARD_SYNC
             0x70 -> SYSTEM_AUDIO_ENABLE
             else -> null
         }

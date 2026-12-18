@@ -42,8 +42,9 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     private var height = 0
     private var fps = 60
     private var displayID = kCGNullDirectDisplay
+    private var isMirror = false
     private let useHEVC = true
-    private var bitrateBps = 18_000_000
+    private var bitrateBps = 28_000_000
     private var loggedEncode = false
     private var loggedDimensionMismatch = false
     private var watchdogTimer: DispatchSourceTimer?
@@ -64,7 +65,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
             if attempt > 0 { try await Task.sleep(for: .milliseconds(100)) }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             if displayID != kCGNullDirectDisplay, CGDisplayIsActive(displayID) != 0,
-               CGDisplayIsInMirrorSet(displayID) == 0,
+               (mirror || CGDisplayIsInMirrorSet(displayID) == 0),
                (mirror || (CGDisplayPixelsWide(displayID) == width && CGDisplayPixelsHigh(displayID) == height)),
                let display = content.displays.first(where: { $0.displayID == displayID }) {
                 match = display
@@ -80,7 +81,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         config.height = height
         let rate = max(30, min(120, fps))
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         config.queueDepth = 3 // retain one current surface for static-desktop IDRs
         config.showsCursor = true
         config.capturesAudio = false
@@ -93,6 +94,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try queue.sync {
             self.displayID = displayID
+            self.isMirror = mirror
             self.width = width
             self.height = height
             self.fps = rate
@@ -147,6 +149,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         audioEnabled = false
         audioConverter.reset()
         displayID = kCGNullDirectDisplay
+        isMirror = false
         latest = nil
         dirty = false
         inFlight = nil
@@ -243,7 +246,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
 
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanFalse)
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
@@ -309,7 +312,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
 
     private func submitLatest() {
         guard inFlight == nil, dirty || pendingForceIdr, let pixel = latest, let session else { return }
-        guard CGDisplayIsActive(displayID) != 0, CGDisplayIsInMirrorSet(displayID) == 0 else {
+        guard CGDisplayIsActive(displayID) != 0, (self.isMirror || CGDisplayIsInMirrorSet(displayID) == 0) else {
             hostLog("[KiriHost] Virtual display inactive or mirrored, stopping video")
             failCapture()
             return

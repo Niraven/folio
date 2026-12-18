@@ -1,6 +1,8 @@
 package dev.kiri.app
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,6 +18,7 @@ import android.speech.SpeechRecognizer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +27,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +47,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -132,12 +138,33 @@ class MainActivity : ComponentActivity() {
     private var wasConnected = false
     /** True while a bounded retry window is live: the connect panel renders "Reconnecting…" for it. */
     private var reconnecting by mutableStateOf(false)
+    /** Set when the user explicitly disconnects/cancels/forgets so launch auto-connect stays off. */
+    private var userDisconnected = false
+    /** Last clipboard text synced between phone and Mac to prevent echo loops. */
+    private var lastSyncedClipboard: String? = null
+    private var clipboardToast: Toast? = null
+
+    private enum class PendingAudioAction { MIC, SKYDIVE, DICTATE }
+    private var pendingAudioAction: PendingAudioAction? = null
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        micMessage = if (granted) {
-            "Permission granted. Tap Mic, Skydive, or Dictate again."
+        val action = pendingAudioAction
+        pendingAudioAction = null
+        if (granted) {
+            micMessage = null
+            if (action != null) {
+                window.decorView.post {
+                    when (action) {
+                        PendingAudioAction.MIC -> useMic(skydive = false)
+                        PendingAudioAction.SKYDIVE -> useMic(skydive = true)
+                        PendingAudioAction.DICTATE -> toggleDictation()
+                    }
+                }
+            } else {
+                micMessage = "Permission granted. Tap Mic, Skydive, or Dictate again."
+            }
         } else {
-            "Microphone permission denied. Enable it in Android settings to send audio."
+            micMessage = "Microphone permission denied. Enable it in Android settings to send audio."
         }
     }
 
@@ -171,6 +198,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAudioAction = PendingAudioAction.DICTATE
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
@@ -224,6 +252,7 @@ class MainActivity : ComponentActivity() {
         } else if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !svc.telemetry.value.connected) {
             micMessage = "Connect to your Mac before sending audio."
         } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAudioAction = if (skydive) PendingAudioAction.SKYDIVE else PendingAudioAction.MIC
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             micMessage = null
@@ -240,6 +269,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun startSession(svc: KiriSessionService, host: String) {
         if (tailscaleIpv4(host) == null || host != hostDraft) return
+        userDisconnected = false
         stopRetryLoop()
         retryGeneration++
         wasConnected = false
@@ -355,11 +385,70 @@ class MainActivity : ComponentActivity() {
      * Stop retries before dropping the wire. The service also closes a pending socket.
      */
     private fun disconnectSession() {
+        userDisconnected = true
         stopAutoReconnect()
         micMessage = null
         val svc = session ?: return
         svc.stopMicCapture() // mute first: no captured audio outlives the session
         svc.disconnect()
+    }
+
+    private fun showClipboardToast(message: String) {
+        clipboardToast?.cancel()
+        clipboardToast = Toast.makeText(this, message, Toast.LENGTH_SHORT).also { it.show() }
+    }
+
+    private fun readPhoneClipboard(): String? {
+        val cm = getSystemService(ClipboardManager::class.java) ?: return null
+        val clip = cm.primaryClip ?: return null
+        if (clip.itemCount <= 0) return null
+        return clip.getItemAt(0)?.coerceToText(this)?.toString()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun syncPhoneClipboardToMac() {
+        val text = readPhoneClipboard() ?: return
+        if (text != lastSyncedClipboard) {
+            lastSyncedClipboard = text
+            session?.sendClipboard(text)
+        }
+    }
+
+    private fun sendMacShortcut(keycode: Int, modifiers: Int = DeckModifier.NONE) {
+        val svc = session ?: return
+        val rev = telemetry.activeLayoutRev
+        lifecycleScope.launch {
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(keycode, modifiers, isDown = true), rev, 0))
+            delay(25L)
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(keycode, modifiers, isDown = false), rev, 0))
+        }
+    }
+
+    private fun pastePhoneToMac() {
+        val svc = session ?: return
+        val text = readPhoneClipboard()
+        lifecycleScope.launch {
+            if (text != null) {
+                lastSyncedClipboard = text
+                svc.sendClipboard(text)
+                delay(60L)
+            }
+            val rev = telemetry.activeLayoutRev
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, DeckModifier.CMD, isDown = true), rev, 0))
+            delay(25L)
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, DeckModifier.CMD, isDown = false), rev, 0))
+        }
+    }
+
+    private fun copyFromMac() {
+        val svc = session ?: return
+        lifecycleScope.launch {
+            val rev = telemetry.activeLayoutRev
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, DeckModifier.CMD, isDown = true), rev, 0))
+            delay(25L)
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, DeckModifier.CMD, isDown = false), rev, 0))
+            delay(180L)
+            svc.pullMacClipboard()
+        }
     }
 
     private fun editHost(host: String) {
@@ -416,6 +505,16 @@ class MainActivity : ComponentActivity() {
             svc.onControlFrame = { frame ->
                 if (frame.type == ControlType.WINDOW_LIST_RESP) inbound = frame
             }
+            svc.onClipboardFromMac = { text ->
+                runOnUiThread {
+                    if (!isDestroyed && text != lastSyncedClipboard) {
+                        lastSyncedClipboard = text
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        cm?.setPrimaryClip(ClipData.newPlainText("Mac clipboard", text))
+                        showClipboardToast("Copied from Mac")
+                    }
+                }
+            }
             viewport?.let(svc::measureViewport)
             surface?.let(svc::attachSurface)
             collector?.cancel()
@@ -424,6 +523,8 @@ class MainActivity : ComponentActivity() {
                 activeHost = pairingRetryHost(live.hostAddress, hostDraft)
                 if (activeHost == null) svc.disconnect()
                 else if (live.connecting) reconnectWindow.open(nowMs())
+            } else if (!userDisconnected && tailscaleIpv4(hostDraft) != null) {
+                startSession(svc, hostDraft)
             }
             collector = lifecycleScope.launch { svc.telemetry.collect { onSessionState(svc, it) } }
         }
@@ -439,6 +540,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        userDisconnected = savedInstanceState?.getBoolean("user_disconnected", false) ?: false
         hostDraft = initialPairingHost(pairingPrefs.getString("mac_host", null), BuildConfig.MAC_IP)
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
@@ -519,15 +621,30 @@ class MainActivity : ComponentActivity() {
                     },
                     onPointer = { session?.sendPointer(it) },
                     onControl = { session?.sendControlFrame(it) },
-                    onRelease = { session?.releaseAllInput() }
+                    onRelease = { session?.releaseAllInput() },
+                    onSpotlight = { sendMacShortcut(DeckKeycode.SPACE, DeckModifier.CMD) },
+                    onAppSwitch = { sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD) },
+                    onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
+                    onPasteToMac = ::pastePhoneToMac,
+                    onCopyFromMac = ::copyFromMac
                 )
             }
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("user_disconnected", userDisconnected)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersiveMode()
+        if (hasFocus) {
+            applyImmersiveMode()
+            if (telemetry.connected) {
+                syncPhoneClipboardToMac()
+            }
+        }
     }
 
     override fun onPause() {
@@ -552,6 +669,7 @@ class MainActivity : ComponentActivity() {
         session?.let { svc ->
             surface?.let(svc::detachSurface)
             svc.onControlFrame = null
+            svc.onClipboardFromMac = null
             svc.stopMicCapture() // never leave the uplink hot past the activity
         }
         session = null
@@ -582,7 +700,12 @@ private fun FolioRootScreen(
     onDestroyed: (android.view.Surface) -> Unit,
     onPointer: (PointerEvent) -> Unit,
     onControl: (ControlFrame) -> Unit,
-    onRelease: () -> Unit
+    onRelease: () -> Unit,
+    onSpotlight: () -> Unit,
+    onAppSwitch: () -> Unit,
+    onEsc: () -> Unit,
+    onPasteToMac: () -> Unit,
+    onCopyFromMac: () -> Unit
 ) {
     val colors = KiriTheme.colors
     var windowY by remember { mutableIntStateOf(0) }
@@ -591,11 +714,32 @@ private fun FolioRootScreen(
     var keyboardOpen by remember(telemetry.connected) { mutableStateOf(false) }
     var inputMode by rememberSaveable { mutableStateOf(SurfaceInputMode.TRACKPAD) }
     var mirror by rememberSaveable { mutableStateOf(true) }
+    var zoom by remember { mutableStateOf(ViewportTransform.Identity) }
     val posture = geometry?.posture ?: FoldPosture.UNFOLDED
     val hinge = geometry?.hingeBoundsPx?.takeIf { posture == FoldPosture.FLEX_LAPTOP }
     val rev = telemetry.activeLayoutRev
     val scale = geometry?.scaleX100 ?: (androidx.compose.ui.platform.LocalDensity.current.density * 100).toInt().coerceIn(100, 300)
     val ready = telemetry.connected && telemetry.renderedFrames > 0 && !telemetry.videoStalled
+    val viewportSize = VideoSize(viewport.width.coerceAtLeast(1), viewport.height.coerceAtLeast(1))
+    val fitSize = telemetry.visibleSize?.fit(viewportSize) ?: viewportSize
+    val fillScale = ViewportTransform.fillScale(
+        viewportSize.width.toFloat(),
+        viewportSize.height.toFloat(),
+        fitSize.width.toFloat(),
+        fitSize.height.toFloat()
+    )
+    val canFill = fillScale > ViewportTransform.ZOOMED_THRESHOLD
+    LaunchedEffect(telemetry.connected, mirror) {
+        zoom = ViewportTransform.Identity
+    }
+    LaunchedEffect(viewport, fitSize) {
+        zoom = zoom.clamp(
+            viewportSize.width.toFloat(),
+            viewportSize.height.toFloat(),
+            fitSize.width.toFloat(),
+            fitSize.height.toFloat()
+        )
+    }
     var showWaiting by remember(telemetry.connected) { mutableStateOf(false) }
     LaunchedEffect(telemetry.connected, ready, telemetry.videoStalled) {
         if (!telemetry.connected || ready) {
@@ -611,16 +755,22 @@ private fun FolioRootScreen(
     val pause = { onControl(ControlFrame(ControlType.AGENT_PAUSE, layoutRev = rev)) }
     val stop = { onControl(ControlFrame(ControlType.AGENT_STOP, layoutRev = rev)) }
     val switcher = rememberWindowSwitcherController(onControl) { rev }
-    val statusSummary = telemetry.visibleSize?.let {
-        "${it.width}×${it.height} · ${telemetry.lostFrames} lost"
-    } ?: "Connected"
+    val modeLabel = if (mirror) "Mirroring Mac" else "Fold desktop"
+    val statusSummary = buildList {
+        add(modeLabel)
+        telemetry.visibleSize?.let { add("${it.width}×${it.height}") }
+        if (telemetry.rttMs > 0f) add("${telemetry.rttMs.roundToInt()}ms")
+        if (telemetry.fps > 0) add("${telemetry.fps}fps")
+        if (telemetry.lostFrames > 0) add("${telemetry.lostFrames} lost")
+    }.joinToString(" · ")
+    var axBannerDismissed by remember(telemetry.connected, telemetry.macAccessibilityMissing) { mutableStateOf(false) }
 
     LaunchedEffect(inbound) { inbound?.let(switcher::onControlFrame) }
     LaunchedEffect(viewport, posture, scale, mirror) {
         if (viewport.width >= 64 && viewport.height >= 64) {
             // IME and fold animations report intermediate sizes on every frame.
             delay(180L)
-            onViewport(ResizeRequest(viewport.width and -2, viewport.height and -2, scale, 120, posture, mirror = mirror))
+            onViewport(ResizeRequest(viewport.width and -2, viewport.height and -2, scale, 60, posture, mirror = mirror))
         }
     }
 
@@ -632,7 +782,17 @@ private fun FolioRootScreen(
             .onGloballyPositioned { windowY = it.positionInWindow().y.roundToInt() },
         content = {
             Box(Modifier.fillMaxSize().onSizeChanged { viewport = it }, contentAlignment = Alignment.Center) {
-                MacSurface(telemetry.visibleSize, inputMode, onSurface, onDestroyed, onPointer)
+                MacSurface(
+                    crop = telemetry.visibleSize,
+                    viewport = viewportSize,
+                    fitSize = fitSize,
+                    zoom = zoom,
+                    onZoomChange = { zoom = it },
+                    inputMode = inputMode,
+                    onSurface = onSurface,
+                    onDestroyed = onDestroyed,
+                    onPointer = onPointer
+                )
                 AnimatedVisibility(
                     visible = !telemetry.connected,
                     enter = fadeIn(tween(150, easing = KiriTheme.motion.enter)),
@@ -641,11 +801,17 @@ private fun FolioRootScreen(
                     pairingPanel()
                 }
                 if (telemetry.connected) {
-                    DisplayModeToggle(
-                        mirror = mirror,
-                        onSelect = { mirror = it },
-                        modifier = Modifier.align(Alignment.TopStart).padding(16.dp)
-                    )
+                    AnimatedVisibility(
+                        visible = zoom.isZoomed,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
+                        enter = fadeIn(tween(120, easing = KiriTheme.motion.enter)) + scaleIn(tween(140, easing = KiriTheme.motion.enter), initialScale = 0.94f),
+                        exit = fadeOut(tween(90, easing = KiriTheme.motion.exit)) + scaleOut(tween(110, easing = KiriTheme.motion.exit), targetScale = 0.96f)
+                    ) {
+                        ZoomResetChip(
+                            scale = zoom.scale,
+                            onReset = { zoom = ViewportTransform.Identity }
+                        )
+                    }
                     AnimatedVisibility(
                         visible = showWaiting && !ready,
                         enter = fadeIn(tween(160, easing = KiriTheme.motion.enter)),
@@ -658,11 +824,28 @@ private fun FolioRootScreen(
                         statusSummary = statusSummary,
                         streamHealthy = ready,
                         inputMode = inputMode,
+                        mirror = mirror,
+                        isZoomed = zoom.isZoomed,
+                        canFill = canFill,
                         agentState = telemetry.agentState,
                         micTransmitting = telemetry.micTransmitting,
                         micRoute = telemetry.micRoute,
+                        skydiveArming = telemetry.skydiveArming,
                         audioPlaying = telemetry.audioPlaying,
                         onAudio = onAudio,
+                        onToggleMirror = { mirror = !mirror },
+                        onToggleFill = {
+                            zoom = if (zoom.isZoomed) {
+                                ViewportTransform.Identity
+                            } else {
+                                ViewportTransform(scale = fillScale).clamp(
+                                    viewportSize.width.toFloat(),
+                                    viewportSize.height.toFloat(),
+                                    fitSize.width.toFloat(),
+                                    fitSize.height.toFloat()
+                                )
+                            }
+                        },
                         onDisconnect = onCancel,
                         onToggleInputMode = {
                             inputMode = if (inputMode == SurfaceInputMode.DIRECT) {
@@ -678,36 +861,74 @@ private fun FolioRootScreen(
                         onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
                         onReconnect = onReconnect,
                         onPause = pause,
-                        onStop = stop
+                        onStop = stop,
+                        onSpotlight = onSpotlight,
+                        onAppSwitch = onAppSwitch,
+                        onEsc = onEsc,
+                        onPasteToMac = onPasteToMac,
+                        onCopyFromMac = onCopyFromMac
                     )
                     if (keyboardOpen) {
                         DisposableEffect(Unit) { onDispose { onCancelDictation() } }
                         RemoteKeyboard(
                             dictating = dictating,
                             onDictate = onDictate,
-                            modifier = Modifier.align(Alignment.TopCenter).padding(12.dp),
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
                             inputEnabled = ready && telemetry.decodedLayoutRev == rev,
                             onKey = { onControl(DeckWire.keyFrame(it, rev, 0)) },
                             onClose = { onCancelDictation(); keyboardOpen = false }
                         )
                     }
-                    if (micMessage != null) {
-                        Surface(
+                    val showAxBanner = telemetry.macAccessibilityMissing && !axBannerDismissed
+                    if (micMessage != null || showAxBanner) {
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(16.dp)
-                                .widthIn(max = 420.dp)
-                                .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
-                            shape = RoundedCornerShape(10.dp),
-                            color = colors.surface.copy(alpha = 0.96f)
+                                .widthIn(max = 420.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(micMessage, modifier = Modifier.weight(1f), style = KiriTheme.type.body, color = colors.ink)
-                                TextButton(onClick = onDismissMicMessage) {
-                                    Text("Dismiss", color = colors.cobalt)
+                            if (showAxBanner) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.surface.copy(alpha = 0.96f)
+                                ) {
+                                    Row(
+                                        Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Mac Accessibility needed for mouse, keyboard & Skydive — remove & re-add Folio in Mac System Settings → Accessibility.",
+                                            modifier = Modifier.weight(1f),
+                                            style = KiriTheme.type.body,
+                                            color = colors.inkDim
+                                        )
+                                        TextButton(onClick = { axBannerDismissed = true }) {
+                                            Text("Dismiss", color = colors.cobalt)
+                                        }
+                                    }
+                                }
+                            }
+                            if (micMessage != null) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = colors.surface.copy(alpha = 0.96f)
+                                ) {
+                                    Row(
+                                        Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(micMessage, modifier = Modifier.weight(1f), style = KiriTheme.type.body, color = colors.ink)
+                                        TextButton(onClick = onDismissMicMessage) {
+                                            Text("Dismiss", color = colors.cobalt)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -752,42 +973,99 @@ private fun FolioRootScreen(
 @Composable
 private fun MacSurface(
     crop: VideoSize?,
+    viewport: VideoSize,
+    fitSize: VideoSize,
+    zoom: ViewportTransform,
+    onZoomChange: (ViewportTransform) -> Unit,
     inputMode: SurfaceInputMode,
     onSurface: (android.view.Surface) -> Unit,
     onDestroyed: (android.view.Surface) -> Unit,
     onPointer: (PointerEvent) -> Unit
 ) {
     val latestOnPointer by rememberUpdatedState(onPointer)
-    val touchController = remember { SurfaceTouchController { latestOnPointer(it) } }
+    val latestZoom by rememberUpdatedState(zoom)
+    val latestOnZoomChange by rememberUpdatedState(onZoomChange)
+    val latestViewport by rememberUpdatedState(viewport)
+    val latestFitSize by rememberUpdatedState(fitSize)
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val touchController = remember(density) {
+        SurfaceTouchController(
+            sink = { latestOnPointer(it) },
+            coordMapper = { x, y, w, h ->
+                latestZoom.viewportToNormalized(
+                    x = x,
+                    y = y,
+                    viewportW = w,
+                    viewportH = h,
+                    contentW = latestFitSize.width.toFloat(),
+                    contentH = latestFitSize.height.toFloat()
+                )
+            },
+            isZoomed = { latestZoom.isZoomed },
+            onViewportGesture = { scaleFactor, focusX, focusY, panDx, panDy ->
+                latestOnZoomChange(
+                    latestZoom.zoomAndPan(
+                        scaleFactor = scaleFactor,
+                        focusX = focusX,
+                        focusY = focusY,
+                        panDx = panDx,
+                        panDy = panDy,
+                        viewportW = latestViewport.width.toFloat(),
+                        viewportH = latestViewport.height.toFloat(),
+                        contentW = latestFitSize.width.toFloat(),
+                        contentH = latestFitSize.height.toFloat()
+                    )
+                )
+            },
+            density = density
+        )
+    }
+    val latestTouchController by rememberUpdatedState(touchController)
     SideEffect { touchController.mode = inputMode }
 
     var touchCue by remember { mutableStateOf<Offset?>(null) }
     val cueColor = KiriTheme.colors.cobalt
-    // Fit the rendered surface, while keeping the measured host viewport independent.
-    Box(Modifier.layout { measurable, constraints ->
-        val viewport = VideoSize(constraints.maxWidth, constraints.maxHeight)
-        val fit = crop?.fit(viewport) ?: viewport
-        val view = measurable.measure(Constraints.fixed(fit.width, fit.height))
-        layout(view.width, view.height) { view.place(0, 0) }
-    }) {
+    // Clip zoomed video to the viewport, while keeping touch input active across the full viewport
+    // (including letterbox margins in Trackpad mode).
+    Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier
+                .layout { measurable, constraints ->
+                    val vp = VideoSize(constraints.maxWidth, constraints.maxHeight)
+                    val fit = crop?.fit(vp) ?: vp
+                    val view = measurable.measure(Constraints.fixed(fit.width, fit.height))
+                    layout(view.width, view.height) { view.place(0, 0) }
+                }
+                .graphicsLayer {
+                    scaleX = zoom.scale
+                    scaleY = zoom.scale
+                    translationX = zoom.panX
+                    translationY = zoom.panY
+                }
+        ) {
+            AndroidView(modifier = Modifier.matchParentSize(), factory = { ctx ->
+                SurfaceView(ctx).apply {
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) = onSurface(holder.surface)
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            if (width > 0 && height > 0) onSurface(holder.surface)
+                        }
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            latestTouchController.cancel()
+                            onDestroyed(holder.surface)
+                        }
+                    })
+                }
+            })
+        }
         AndroidView(modifier = Modifier.matchParentSize(), factory = { ctx ->
-            SurfaceView(ctx).apply {
-                holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) = onSurface(holder.surface)
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (width > 0 && height > 0) onSurface(holder.surface)
-                    }
-                    override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        touchController.cancel()
-                        onDestroyed(holder.surface)
-                    }
-                })
+            android.view.View(ctx).apply {
                 setOnTouchListener { view, event ->
                     touchCue = when (event.actionMasked) {
                         android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> null
                         else -> Offset(event.x.coerceIn(0f, view.width.toFloat()), event.y.coerceIn(0f, view.height.toFloat()))
                     }
-                    touchController.onMotionEvent(event, view.width, view.height)
+                    latestTouchController.onMotionEvent(event, view.width, view.height)
                     true
                 }
             }
@@ -801,59 +1079,25 @@ private fun MacSurface(
 }
 
 @Composable
-private fun DisplayModeToggle(
-    mirror: Boolean,
-    onSelect: (Boolean) -> Unit,
+private fun ZoomResetChip(
+    scale: Float,
+    onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = KiriTheme.colors
-    val motion = KiriTheme.motion
-    Row(
+    val label = String.format(java.util.Locale.US, "%.1f× · Fit", scale)
+    Box(
         modifier = modifier
+            .heightIn(min = 40.dp)
             .clip(KiriTheme.shapes.capsule)
-            .background(colors.surface.copy(alpha = 0.94f))
+            .background(colors.surface.copy(alpha = 0.90f))
             .border(1.dp, colors.hairline, KiriTheme.shapes.capsule)
-            .padding(4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .clickable(role = Role.Button, onClick = onReset)
+            .semantics { contentDescription = "Reset zoom to fit Mac screen" }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
     ) {
-        listOf(true to "Mirror Mac", false to "Fold desktop").forEach { (value, label) ->
-            val selectedNow = mirror == value
-            val active by animateFloatAsState(if (selectedNow) 1f else 0f, tween(120, easing = motion.enter), label = "DisplayMode")
-            val interaction = remember { MutableInteractionSource() }
-            val pressed by interaction.collectIsPressedAsState()
-            val pressScale by animateFloatAsState(if (pressed) 0.97f else 1f, tween(120, easing = motion.enter), label = "DisplayModePress")
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                    .clip(KiriTheme.shapes.capsule)
-                    .background(
-                        when {
-                            active > 0.01f -> colors.cobalt.copy(alpha = active)
-                            pressed -> colors.elevated
-                            else -> Color.Transparent
-                        }
-                    )
-                    .border(1.dp, Color.White.copy(alpha = 0.12f * active), KiriTheme.shapes.capsule)
-                    .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                        onSelect(value)
-                    }
-                    .semantics {
-                        contentDescription = label
-                        selected = selectedNow
-                    }
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    style = KiriTheme.type.body.copy(fontWeight = if (selectedNow) FontWeight.Medium else FontWeight.Normal),
-                    color = if (selectedNow) colors.ink else colors.ink.copy(alpha = 0.84f),
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-        }
+        Text(label, style = KiriTheme.type.numericSmall, color = colors.ink, maxLines = 1, softWrap = false)
     }
 }
 

@@ -32,6 +32,7 @@ public enum ControlType: UInt8, Sendable {
     case agentPause = 0x41
     case agentStop = 0x42
     case agentStopAck = 0x43
+    case clipboardSync = 0x50
 }
 
 public enum MediaKind: UInt8, Sendable {

@@ -59,11 +59,17 @@ fun SessionControls(
     statusSummary: String,
     streamHealthy: Boolean,
     inputMode: SurfaceInputMode,
+    mirror: Boolean,
+    isZoomed: Boolean,
+    canFill: Boolean,
     agentState: String,
     micTransmitting: Boolean,
     micRoute: MicRoute,
+    skydiveArming: Boolean = false,
     audioPlaying: Boolean,
     onAudio: () -> Unit,
+    onToggleMirror: () -> Unit,
+    onToggleFill: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleInputMode: () -> Unit,
     onMic: () -> Unit,
@@ -73,7 +79,12 @@ fun SessionControls(
     onRefresh: () -> Unit,
     onReconnect: () -> Unit,
     onPause: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    onSpotlight: () -> Unit = {},
+    onAppSwitch: () -> Unit = {},
+    onEsc: () -> Unit = {},
+    onPasteToMac: () -> Unit = {},
+    onCopyFromMac: () -> Unit = {}
 ) {
     val colors = KiriTheme.colors
     var expanded by remember { mutableStateOf(false) }
@@ -103,6 +114,7 @@ fun SessionControls(
     BoxWithConstraints(modifier, contentAlignment = Alignment.BottomEnd) {
         val viewportWidth = constraints.maxWidth
         val height = constraints.maxHeight
+        val viewportMaxHeight = maxHeight
         val compact = maxWidth < 490.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         var dock by remember { mutableStateOf(IntSize.Zero) }
         val spanX by rememberUpdatedState((viewportWidth - dock.width).coerceAtLeast(0).toFloat())
@@ -114,8 +126,15 @@ fun SessionControls(
             val left by remember { derivedStateOf { edge > .5f } }
             val below by remember { derivedStateOf { lift > .5f } }
             val gap = with(LocalDensity.current) { 8.dp.toPx() }
-            val room = with(LocalDensity.current) { (spanY * .5f - gap).coerceAtLeast(0f).toDp() }
-            val help = if (pad) "Slide to move. Tap to click. Double-tap and hold to drag." else "Tap to click. Hold for right-click. Drag to move items."
+            val availablePx = (if (below) spanY * lift else spanY * (1f - lift)) - gap
+            val room = with(LocalDensity.current) {
+                availablePx.coerceAtLeast(0f).toDp()
+            }.coerceAtMost((viewportMaxHeight - 80.dp).coerceAtLeast(0.dp))
+            val help = if (pad) {
+                "Slide to move. Tap to click. Double-tap and hold to drag. Two fingers: scroll Mac, pinch to zoom, or tap for right-click."
+            } else {
+                "Tap to click. Hold for right-click. Drag to move items. Two fingers: scroll (or pan while zoomed), pinch to zoom, or tap for right-click."
+            }
             val origin = TransformOrigin(if (left) .12f else .88f, if (below) 0f else 1f)
             AnimatedVisibility(visible = expanded || hint, modifier = Modifier.heightIn(max = room).graphicsLayer {
                     val align = if (left) size.width - dock.width else 0f
@@ -130,10 +149,72 @@ fun SessionControls(
                     .border(1.dp, dockBorder, RoundedCornerShape(16.dp))
                     .verticalScroll(rememberScrollState())
                     .padding(12.dp)) {
-                    Text(help + " Two fingers: scroll or tap for right-click.", style = KiriTheme.type.body, color = colors.inkDim)
+                    Text(help, style = KiriTheme.type.body, color = colors.inkDim)
                     if (expanded) {
                         Text(statusSummary, Modifier.padding(top = 8.dp, bottom = 10.dp), style = KiriTheme.type.numericSmall,
                             color = if (streamHealthy) colors.inkDim else colors.arm)
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            @Composable fun quickChip(
+                                label: String,
+                                description: String = label,
+                                accent: Boolean = false,
+                                action: () -> Unit
+                            ) {
+                                val interaction = remember { MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val pressScale by animateFloatAsState(
+                                    if (pressed) 0.97f else 1f,
+                                    tween(120, easing = motion.enter),
+                                    label = "QuickChipPress"
+                                )
+                                Box(
+                                    Modifier
+                                        .height(40.dp)
+                                        .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                        .clip(KiriTheme.shapes.chip)
+                                        .background(
+                                            when {
+                                                pressed -> colors.elevated
+                                                accent -> colors.cobalt.copy(alpha = 0.16f)
+                                                else -> colors.elevated.copy(alpha = 0.65f)
+                                            }
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (accent) colors.cobalt.copy(alpha = 0.55f) else colors.hairline,
+                                            KiriTheme.shapes.chip
+                                        )
+                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                                            expanded = false; interactionTick++; action()
+                                        }
+                                        .semantics { contentDescription = description }
+                                        .padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        label,
+                                        style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            quickChip("Spotlight", "Open Mac Spotlight", accent = true, action = onSpotlight)
+                            quickChip("⌘Tab", "Switch Mac apps", action = onAppSwitch)
+                            quickChip("Esc", "Send Escape key", action = onEsc)
+                            quickChip("Paste", "Paste phone clipboard to Mac", action = onPasteToMac)
+                            quickChip("Copy", "Copy from Mac to phone clipboard", action = onCopyFromMac)
+                        }
+                        Spacer(Modifier.height(8.dp))
                         Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
                         Spacer(Modifier.height(4.dp))
                         @Composable fun item(label: String, tint: Color = colors.ink, action: () -> Unit) {
@@ -157,6 +238,8 @@ fun SessionControls(
                             }
                         }
                         if (compact) item("Windows", action = onWindows)
+                        if (canFill || isZoomed) item(if (isZoomed) "Fit Mac screen" else "Fill screen", action = onToggleFill)
+                        item(if (mirror) "Switch to Fold desktop" else "Switch to Mirror Mac", action = onToggleMirror)
                         item(if (audioPlaying) "Mute Mac audio" else "Play Mac audio", action = onAudio)
                         item("Refresh video", action = onRefresh)
                         item("Reconnect", action = onReconnect)
@@ -242,14 +325,20 @@ fun SessionControls(
                                 softWrap = false
                             )
                             if (detail != null) Text(detail, style = KiriTheme.type.numericSmall,
-                                color = if (micRoute == MicRoute.ROUTED) colors.live else colors.inkDim,
+                                color = if (detail == "Routed") colors.live else colors.inkDim,
                                 maxLines = 1, softWrap = false)
                         }
                     }
                 }
                 Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-                    key("Touch", !pad) { if (pad) onToggleInputMode(); hint = true }
-                    key("Trackpad", pad) { if (!pad) onToggleInputMode(); hint = true }
+                    key(
+                        label = if (pad) "Trackpad" else "Touch",
+                        selectedNow = pad,
+                        description = if (pad) "Trackpad mode, tap to switch to Touch" else "Touch mode, tap to switch to Trackpad"
+                    ) {
+                        onToggleInputMode()
+                        hint = true
+                    }
                     Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(colors.hairline))
                     key("Keyboard", action = onKeyboard)
                     if (!compact) key("Windows", action = onWindows)
@@ -266,6 +355,7 @@ fun SessionControls(
                     description = if (micTransmitting) "Mute microphone. ${routeLabel.orEmpty()}"
                         else "Start sending microphone audio", detail = routeLabel, action = onMic)
                 key("Skydive", description = "Toggle Skydive when the microphone is routed",
+                    detail = if (skydiveArming) "Arming…" else null,
                     cobalt = true, action = onSkydive)
                 val overflowInteraction = remember { MutableInteractionSource() }
                 val overflowPressed by overflowInteraction.collectIsPressedAsState()

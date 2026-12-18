@@ -7,7 +7,7 @@ import org.junit.Test
 
 class SurfaceTouchControllerTest {
     private val events = mutableListOf<PointerEvent>()
-    private val controller = SurfaceTouchController { events += it }
+    private val controller = SurfaceTouchController(sink = { events += it })
 
     private fun pt(id: Int, x: Float, y: Float) = SurfaceTouchController.TouchPoint(id, x, y)
 
@@ -199,5 +199,70 @@ class SurfaceTouchControllerTest {
             assertEquals(-1f, it.xNorm, 0.0001f)
             assertEquals(-1f, it.yNorm, 0.0001f)
         }
+    }
+
+    @Test fun zoomedTrackpadTwoFingerDragScrollsMacWhileDirectPansLocally() {
+        val localEvents = mutableListOf<PointerEvent>()
+        var viewportPans = 0
+        var viewportPinches = 0
+        val zoomedController = SurfaceTouchController(
+            sink = { localEvents += it },
+            isZoomed = { true },
+            onViewportGesture = { scale, _, _, _, _ ->
+                if (scale != 1f) viewportPinches++ else viewportPans++
+            },
+            density = 3f
+        )
+
+        // Trackpad mode while zoomed: two-finger drag scrolls Mac, does NOT pan locally.
+        zoomedController.mode = SurfaceInputMode.TRACKPAD
+        zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 100L, 1000, 1000)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 500f), pt(1, 500f, 500f)),
+            1, 110L, 1000, 1000
+        )
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 440f), pt(1, 500f, 440f)),
+            0, 120L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 300f, 440f)), 0, 130L, 1000, 1000)
+        assertEquals(0, viewportPans)
+        assertTrue(localEvents.any { it.kind == PointerKind.SCROLL && it.dy < 0f })
+
+        // Trackpad mode while zoomed: two-finger pinch still zooms locally.
+        localEvents.clear()
+        zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 200L, 1000, 1000)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 500f), pt(1, 500f, 500f)),
+            1, 210L, 1000, 1000
+        )
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 250f, 500f), pt(1, 550f, 500f)),
+            0, 220L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 250f, 500f)), 0, 230L, 1000, 1000)
+        assertTrue(viewportPinches > 0)
+        assertTrue(localEvents.isEmpty())
+
+        // Direct mode while zoomed: two-finger drag pans locally.
+        zoomedController.mode = SurfaceInputMode.DIRECT
+        zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 300L, 1000, 1000)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 500f), pt(1, 500f, 500f)),
+            1, 310L, 1000, 1000
+        )
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 440f), pt(1, 500f, 440f)),
+            0, 320L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 300f, 440f)), 0, 330L, 1000, 1000)
+        assertTrue(viewportPans > 0)
+        assertTrue(localEvents.isEmpty())
     }
 }

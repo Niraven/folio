@@ -31,6 +31,14 @@ else
 fi
 swift build -c release --product "$target" --disable-dependency-cache
 bin=$(swift build -c release --show-bin-path)
+if [[ -n ${FOLIO_SIGN_IDENTITY-} ]]; then
+    SIGN_IDENTITY=$FOLIO_SIGN_IDENTITY
+elif command -v security >/dev/null 2>&1 && security find-identity -v -p codesigning 2>/dev/null | grep -q "Folio Local Signing"; then
+    SIGN_IDENTITY="Folio Local Signing"
+else
+    SIGN_IDENTITY="-"
+fi
+printf 'Signing identity: %s\n' "$SIGN_IDENTITY"
 if [[ $target == KiriHost ]]; then
     artifact=Folio.app
     mkdir -p Folio.app/Contents/{MacOS,Resources}
@@ -46,10 +54,10 @@ else
     cp ../../BridgeInfo.plist "$bundle/Contents/Info.plist"
     plutil -lint "$bundle/Contents/Info.plist"
     cp "$artifact" "$bundle/Contents/MacOS/"
-    codesign --force --sign - --timestamp=none "$bundle"
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$bundle"
     codesign --verify --strict --verbose=2 "$bundle"
     printf 'Optional bundle: %s/%s\n' "$work" "$bundle"
 fi
-codesign --force --sign - --timestamp=none "$artifact"
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$artifact"
 codesign --verify --strict --verbose=2 "$artifact"
 printf 'Built %s/%s\n' "$work" "$artifact"

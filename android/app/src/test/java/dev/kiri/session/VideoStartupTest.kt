@@ -80,9 +80,33 @@ class VideoStartupTest {
         for (time in 0L..16_000L step 200) startup.poll(time, 0)
         assertTrue(startup.exhausted)
         assertTrue(startup.shouldRecreate(16_000))
-        startup.restart()
+        startup.retry()
+        startup.restart() // mirrors bindDecoder()
         assertFalse(startup.shouldRecreate(16_000))
-        assertNotNull(startup.poll(16_000, 0))
+        val recovered = startup.poll(16_000, 0)!!
+        assertEquals(fold, recovered.resize)
+        assertEquals(
+            listOf(ControlType.RELEASE_ALL_INPUT, ControlType.RESIZE_DISPLAY, ControlType.REQUEST_IDR),
+            recovered.controls { 1 }.map { it.type }
+        )
+    }
+
+    @Test fun codecFailureRecreateRearmsResizeOnNextPoll() {
+        startup.measure(fold)
+        startup.connect()
+        startup.poll(0, 0)
+        startup.rendered(startup.rev, 1)
+        startup.failed(100)
+        assertTrue(startup.shouldRecreate(1100))
+        startup.retry()
+        startup.restart() // mirrors bindDecoder()
+        assertFalse(startup.shouldRecreate(1100))
+        val recovered = startup.poll(1100, 1)!!
+        assertEquals(fold, recovered.resize)
+        assertEquals(
+            listOf(ControlType.RELEASE_ALL_INPUT, ControlType.RESIZE_DISPLAY, ControlType.REQUEST_IDR),
+            recovered.controls { 1 }.map { it.type }
+        )
     }
 
     @Test fun mirrorChangesRevisionAndIsReplayedOnReconnect() {

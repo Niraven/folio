@@ -70,7 +70,9 @@ data class SessionTelemetry(
     val windowCount: Int = 0,
     val frontmostAppName: String = "",
     val micError: String? = null,
-    val micRoute: MicRoute = MicRoute.OFF
+    val micRoute: MicRoute = MicRoute.OFF,
+    val macAccessibilityMissing: Boolean = false,
+    val skydiveArming: Boolean = false
 )
 
 /** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
@@ -395,6 +397,9 @@ class KiriSessionService : Service() {
      */
     @Volatile var onControlFrame: ((ControlFrame) -> Unit)? = null
 
+    /** Invoked when the Mac host sends a UTF-8 clipboard update via `CLIPBOARD_SYNC`. */
+    @Volatile var onClipboardFromMac: ((String) -> Unit)? = null
+
     /**
      * The session's connected UDP media socket (`connected` to host:[KiriWire.MEDIA_PORT]).
      * Used for video and other session media. Null while disconnected.
@@ -502,8 +507,19 @@ class KiriSessionService : Service() {
         decoder?.release()
         decoder = null
         startup.restart()
-        _telemetry.update { it.copy(decodedLayoutRev = 0, renderedFrames = 0, visibleSize = null, videoStalled = false) }
+        _telemetry.update {
+            it.copy(
+                decodedLayoutRev = 0,
+                videoPackets = 0,
+                assembledFrames = 0,
+                renderedFrames = 0,
+                visibleSize = null,
+                videoStalled = false
+            )
+        }
         val current = link ?: return
+        current.packets.set(0)
+        current.assembled.set(0)
         current.rendered.set(0)
         val surface = target?.takeIf { it.isValid } ?: return
         val req = startup.viewport ?: return
@@ -533,6 +549,9 @@ class KiriSessionService : Service() {
                         _telemetry.update { it.copy(decodedLayoutRev = 0, videoStalled = true) }
                     }
                 }
+            },
+            onRequestIdr = {
+                sendControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = startup.rev, seq = seqCounter.incrementAndGet()))
             })
         decoder = next
     }
@@ -678,35 +697,63 @@ class KiriSessionService : Service() {
         val now = System.nanoTime()
         val revision = startup.rev
         skydiveJob?.cancel()
-        if (!skydive.tap(now, revision, uplink.hasFreshRoute(now))) return
+        if (!skydive.tap(now, revision, uplink.hasFreshRoute(now))) {
+            _telemetry.update { it.copy(skydiveArming = false) }
+            return
+        }
+        _telemetry.update { it.copy(skydiveArming = true, micError = null) }
         skydiveJob = scope.launch(writer) {
-            while (isActive) {
-                val keys = synchronized(this@KiriSessionService) {
-                    if (!isActive || link !== current || micUplink !== uplink) return@launch
-                    val live = telemetry.value
-                    val at = System.nanoTime()
-                    when (skydive.poll(at, startup.rev, audioLayoutReady(live), uplink.hasFreshRoute(at))) {
-                        SkydiveRequest.Result.DROP -> return@launch
-                        SkydiveRequest.Result.WAIT -> null
-                        SkydiveRequest.Result.FIRE -> {
-                            val (down, up) = DeckKey(DeckKeycode.SPACE, DeckModifier.CTRL).taps().map {
-                                DeckWire.keyFrame(it, revision, seqCounter.incrementAndGet()).encode()
-                            }
-                            down + up
-                        }
-                    }
-                }
-                if (keys != null) {
-                    // Recheck after any wait for the socket writer. Never hold the session lock over TCP.
-                    writeControlBytesNow(current, keys) {
+            try {
+                while (isActive) {
+                    val keyPair = synchronized(this@KiriSessionService) {
+                        if (!isActive || link !== current || micUplink !== uplink) return@launch
                         val live = telemetry.value
                         val at = System.nanoTime()
-                        isActive && live.activeLayoutRev == revision && audioLayoutReady(live) &&
-                            at - now < MicUplink.ROUTE_TIMEOUT_NS && uplink.hasFreshRoute(at)
+                        when (skydive.poll(at, startup.rev, audioLayoutReady(live), uplink.hasFreshRoute(at))) {
+                            SkydiveRequest.Result.DROP -> {
+                                _telemetry.update {
+                                    it.copy(
+                                        skydiveArming = false,
+                                        micError = "Skydive timed out waiting for Mac mic route — check FolioMicBridge on Mac"
+                                    )
+                                }
+                                return@launch
+                            }
+                            SkydiveRequest.Result.WAIT -> null
+                            SkydiveRequest.Result.FIRE -> {
+                                val (down, up) = DeckKey(DeckKeycode.SPACE, DeckModifier.CTRL).taps().map {
+                                    DeckWire.keyFrame(it, revision, seqCounter.incrementAndGet()).encode()
+                                }
+                                down to up
+                            }
+                        }
                     }
-                    return@launch
+                    if (keyPair != null) {
+                        val (downBytes, upBytes) = keyPair
+                        var sentDown = false
+                        // Recheck after any wait for the socket writer. Never hold the session lock over TCP.
+                        writeControlBytesNow(current, downBytes) {
+                            val live = telemetry.value
+                            val at = System.nanoTime()
+                            val ok = isActive && live.activeLayoutRev == revision && audioLayoutReady(live) &&
+                                at - now < MicUplink.ROUTE_TIMEOUT_NS && uplink.hasFreshRoute(at)
+                            if (ok) sentDown = true
+                            ok
+                        }
+                        if (sentDown) {
+                            try {
+                                delay(25L)
+                            } finally {
+                                writeControlBytesNow(current, upBytes)
+                            }
+                        }
+                        _telemetry.update { it.copy(skydiveArming = false) }
+                        return@launch
+                    }
+                    delay(40)
                 }
-                delay(40)
+            } finally {
+                _telemetry.update { it.copy(skydiveArming = false) }
             }
         }
     }
@@ -715,6 +762,7 @@ class KiriSessionService : Service() {
         skydive.cancel()
         skydiveJob?.cancel()
         skydiveJob = null
+        _telemetry.update { it.copy(skydiveArming = false) }
     }
 
     fun dismissMicError() {
@@ -729,6 +777,33 @@ class KiriSessionService : Service() {
     }
 
     fun sendControlFrame(frame: ControlFrame) = sendControl(frame)
+
+    @Synchronized
+    fun sendClipboard(text: String) {
+        if (text.isEmpty()) return
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val payload = bytes.copyOf(minOf(bytes.size, MAX_CLIPBOARD_BYTES))
+        sendControl(
+            ControlFrame(
+                ControlType.CLIPBOARD_SYNC,
+                layoutRev = startup.rev,
+                seq = seqCounter.incrementAndGet(),
+                payload = payload
+            )
+        )
+    }
+
+    @Synchronized
+    fun pullMacClipboard() {
+        sendControl(
+            ControlFrame(
+                ControlType.CLIPBOARD_SYNC,
+                flags = 1,
+                layoutRev = startup.rev,
+                seq = seqCounter.incrementAndGet()
+            )
+        )
+    }
 
     internal fun dictationReady(start: SessionTelemetry) =
         canDictate(start, telemetry.value, lastInboundAtNs.get(), System.nanoTime())
@@ -805,7 +880,7 @@ class KiriSessionService : Service() {
     private fun handleControlFrame(frame: ControlFrame) {
         var forwarded = frame
         when (frame.type) {
-            ControlType.HEARTBEAT_PONG -> onHeartbeatPong(frame.seq)
+            ControlType.HEARTBEAT_PONG -> onHeartbeatPong(frame.seq, frame.flags)
 
             // Symmetric liveness: answer pings if a host ever probes us first.
             ControlType.HEARTBEAT_PING -> sendControl(
@@ -842,6 +917,16 @@ class KiriSessionService : Service() {
                 }
             }
 
+            ControlType.CLIPBOARD_SYNC -> {
+                if (frame.payload.isNotEmpty()) {
+                    val len = minOf(frame.payload.size, MAX_CLIPBOARD_BYTES)
+                    val text = String(frame.payload, 0, len, Charsets.UTF_8)
+                    if (text.isNotEmpty()) {
+                        onClipboardFromMac?.invoke(text)
+                    }
+                }
+            }
+
             else -> Unit
         }
 
@@ -849,13 +934,25 @@ class KiriSessionService : Service() {
         onControlFrame?.invoke(forwarded)
     }
 
-    private fun onHeartbeatPong(seq: Int) {
-        val sentAtNs = inflightPings.remove(seq) ?: return
+    private fun onHeartbeatPong(seq: Int, flags: Byte) {
+        val axMissing = (flags.toInt() and 1) != 0
+        val sentAtNs = inflightPings.remove(seq)
+        if (sentAtNs == null) {
+            if (_telemetry.value.macAccessibilityMissing != axMissing) {
+                _telemetry.update { it.copy(macAccessibilityMissing = axMissing) }
+            }
+            return
+        }
         val sampleMs = (System.nanoTime() - sentAtNs) / 1_000_000f
-        if (sampleMs < 0f || sampleMs > 5_000f) return
+        if (sampleMs < 0f || sampleMs > 5_000f) {
+            if (_telemetry.value.macAccessibilityMissing != axMissing) {
+                _telemetry.update { it.copy(macAccessibilityMissing = axMissing) }
+            }
+            return
+        }
         _telemetry.update {
             val smoothed = if (it.rttMs <= 0f) sampleMs else it.rttMs * 0.8f + sampleMs * 0.2f
-            it.copy(rttMs = smoothed.coerceAtLeast(0.1f))
+            it.copy(rttMs = smoothed.coerceAtLeast(0.1f), macAccessibilityMissing = axMissing)
         }
     }
 
@@ -942,7 +1039,10 @@ class KiriSessionService : Service() {
                 // A Surface can become valid again without a new attach callback.
                 if (decoder != null && target?.isValid != true) bindDecoder()
                 if (decoder == null && target?.isValid == true && startup.viewport != null) bindDecoder()
-                if (decoder != null && startup.shouldRecreate(now)) bindDecoder()
+                if (decoder != null && startup.shouldRecreate(now)) {
+                    startup.retry()
+                    bindDecoder()
+                }
                 val action = if (decoder != null) startup.poll(now, current.framesStarted) else null
                 if (action != null || now - current.lastReportMs >= 1000) {
                     current.lastReportMs = now
@@ -1083,5 +1183,6 @@ class KiriSessionService : Service() {
         const val MIC_SILENCED = "Android silenced the microphone. Check mic access or close other recording apps, then tap Mic to retry."
         const val HEARTBEAT_INTERVAL_MS = 200L // matches host 500ms watchdog budget
         const val FPS_IDLE_AFTER_NS = 1_500_000_000L
+        const val MAX_CLIPBOARD_BYTES = 65_536
     }
 }

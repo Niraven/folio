@@ -1,4 +1,5 @@
 import Foundation
+import ApplicationServices
 import Network
 import Synchronization
 import KiriProtocol
@@ -159,8 +160,8 @@ public final class TransportServer: @unchecked Sendable {
         }
     }
 
-    // Six datagrams per millisecond (~55 Mbps payload) leaves headroom for
-    // the 18 Mbps encoder. Wait for all completions before admitting another burst.
+    // Twelve datagrams per millisecond (~110 Mbps payload) leaves headroom for
+    // the 28 Mbps encoder and clears IDRs in half the time. Wait for all completions before admitting another burst.
     private final class Burst: @unchecked Sendable {
         var remaining = 0
         var failed = false
@@ -172,7 +173,7 @@ public final class TransportServer: @unchecked Sendable {
             completion(true)
             return
         }
-        let end = min(start + 6, packets.count)
+        let end = min(start + 12, packets.count)
         let burst = Burst()
         burst.remaining = end - start
         for packet in packets[start..<end] {
@@ -291,7 +292,13 @@ public final class TransportServer: @unchecked Sendable {
                     if frame.type == .heartbeatPing {
                         self.lastHeartbeatAt = CaptureEncodePipeline.monotonicMicros()
                         self.heartbeatLate = false
-                        let pong = ControlFrame(type: .heartbeatPong, layoutRev: frame.layoutRev, seq: frame.seq, payload: frame.payload)
+                        let pong = ControlFrame(
+                            type: .heartbeatPong,
+                            flags: AXIsProcessTrusted() ? 0 : 1,
+                            layoutRev: frame.layoutRev,
+                            seq: frame.seq,
+                            payload: frame.payload
+                        )
                         conn.send(content: pong.encode(), completion: .idempotent)
                     } else if self.heartbeatLate && (frame.type == .inputKey || frame.type == .inputPointer) {
                         continue

@@ -4,9 +4,27 @@ import CoreGraphics
 import KiriProtocol
 import Synchronization
 
-// Keep diagnostics visible immediately when stdout is redirected on the Mac.
+private let hostLogLock = NSLock()
+private let hostLogURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Logs/Folio/host.log")
+
+// Keep diagnostics visible immediately when stdout is redirected on the Mac,
+// and append to ~/Library/Logs/Folio/host.log so LaunchServices launches remain inspectable.
 func hostLog(_ message: String) {
-    FileHandle.standardOutput.write(Data((message + "\n").utf8))
+    let line = Data((message + "\n").utf8)
+    hostLogLock.withLock {
+        try? FileHandle.standardOutput.write(contentsOf: line)
+        let dir = hostLogURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: hostLogURL.path) {
+            FileManager.default.createFile(atPath: hostLogURL.path, contents: nil)
+        }
+        if let fh = try? FileHandle(forWritingTo: hostLogURL) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: line)
+        }
+    }
 }
 
 @MainActor
@@ -24,8 +42,13 @@ final class KiriHostCoordinator {
     private var desiredLayout: ResizeRequest?
     private var recoveryAttempts = 0
     private var configuring = false
+    private static let maxClipboardBytes = 65_536
     private var captureActive = false
+    private var effectiveMirrorActive = false
     private var captureDisplayID: CGDirectDisplayID = kCGNullDirectDisplay
+    private var clipboardTimer: DispatchSourceTimer?
+    private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastClipboardFromPhone: String?
     // Drop unauthorized frames on the transport queue, even while the prompt occupies main.
     private nonisolated let screenAuthorized = Atomic(false)
     private nonisolated var isAuthorized: Bool { screenAuthorized.load(ordering: .acquiring) }
@@ -79,15 +102,18 @@ final class KiriHostCoordinator {
             DispatchQueue.main.async {
                 self?.clientRevision = nil
                 self?.menuBar?.setConnection(live: true, peerName: "Paired phone")
+                self?.startClipboardMonitor()
             }
         }
         transport.onClientDisconnected = { [weak self] in
             DispatchQueue.main.async {
+                self?.stopClipboardMonitor()
                 self?.menuBar?.setConnection(live: false)
                 self?.pendingLayout = nil
                 self?.desiredLayout = nil
                 self?.generation &+= 1
                 self?.captureActive = false
+                self?.effectiveMirrorActive = false
                 self?.menuBar?.setDisplay(nil)
                 self?.display.reset()
                 if let self, !self.configuring {
@@ -133,12 +159,19 @@ final class KiriHostCoordinator {
     }
 
     private func waitForScreenRecording() async -> Bool {
-        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() { return true }
+        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() {
+            hostLog("[KiriHost] Screen Recording permission granted")
+            return true
+        }
+        hostLog("[KiriHost] Waiting for Screen Recording permission (if rebuilt, remove and re-add Folio in System Settings -> Screen & System Audio Recording)")
         menuBar?.showScreenRecordingSetup()
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(2)) }
             catch { return false }
-            if CGPreflightScreenCaptureAccess() { return true }
+            if CGPreflightScreenCaptureAccess() {
+                hostLog("[KiriHost] Screen Recording permission granted")
+                return true
+            }
         }
         return false
     }
@@ -182,24 +215,26 @@ final class KiriHostCoordinator {
             do {
                 let id: CGDirectDisplayID
                 var captureWidth = width, captureHeight = height
+                var effectiveMirror = request.mirror
                 if request.mirror {
                     display.reset()
-                    var count: UInt32 = 0
-                    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { throw VirtualDisplayManager.Failure.invalidDisplay }
-                    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-                    guard CGGetActiveDisplayList(count, &ids, &count) == .success,
-                          let builtIn = ids.prefix(Int(count)).first(where: { CGDisplayIsBuiltin($0) != 0 }),
-                          let mode = CGDisplayCopyDisplayMode(builtIn), width >= 2, height >= 2 else { throw VirtualDisplayManager.Failure.invalidDisplay }
-                    id = builtIn
-                    let factor = min(1.0, Double(width) / Double(mode.pixelWidth), Double(height) / Double(mode.pixelHeight))
-                    captureWidth = max(2, Int(Double(mode.pixelWidth) * factor) / 2 * 2)
-                    captureHeight = max(2, Int(Double(mode.pixelHeight) * factor) / 2 * 2)
+                    if let (mirrorID, mode) = Self.resolveMirrorDisplay() {
+                        guard width >= 2, height >= 2 else { throw VirtualDisplayManager.Failure.invalidDisplay }
+                        id = mirrorID
+                        let factor = min(1.0, Double(width) / Double(mode.pixelWidth), Double(height) / Double(mode.pixelHeight))
+                        captureWidth = max(2, Int(Double(mode.pixelWidth) * factor) / 2 * 2)
+                        captureHeight = max(2, Int(Double(mode.pixelHeight) * factor) / 2 * 2)
+                    } else {
+                        hostLog("[KiriHost] No active physical display (lid closed?) — falling back to Fold virtual display")
+                        effectiveMirror = false
+                        id = try display.configure(widthPx: width, heightPx: height, scale: scale, refreshHz: Double(fps))
+                    }
                 } else {
                     id = try display.configure(widthPx: width, heightPx: height, scale: scale, refreshHz: Double(fps))
                 }
-                hostLog("[KiriHost] Display id=\(id) mirror=\(request.mirror) rev=\(revision) \(captureWidth)x\(captureHeight)@\(fps)")
+                hostLog("[KiriHost] Display id=\(id) mirror=\(effectiveMirror) rev=\(revision) \(captureWidth)x\(captureHeight)@\(fps)")
                 try await pipeline.start(displayID: id, width: captureWidth, height: captureHeight, fps: fps,
-                                         layoutRev: revision, generation: epoch, mirror: request.mirror)
+                                         layoutRev: revision, generation: epoch, mirror: effectiveMirror)
                 guard generation == epoch else {
                     await pipeline.stop()
                     continue
@@ -207,7 +242,8 @@ final class KiriHostCoordinator {
                 input.updateDisplayBounds(for: id)
                 input.updateLayoutRevision(revision)
                 captureDisplayID = id
-                menuBar?.setDisplay(widthPx: captureWidth, heightPx: captureHeight, scale: scale, isVirtual: !request.mirror)
+                effectiveMirrorActive = effectiveMirror
+                menuBar?.setDisplay(widthPx: captureWidth, heightPx: captureHeight, scale: scale, isVirtual: !effectiveMirror)
                 captureActive = true
                 transport.markLayoutReady(epoch, revision: revision)
                 pipeline.requestImmediateKeyframe()
@@ -226,6 +262,70 @@ final class KiriHostCoordinator {
                 }
             }
         }
+    }
+
+    private static func resolveMirrorDisplay() -> (CGDirectDisplayID, CGDisplayMode)? {
+        let main = CGMainDisplayID()
+        if main != kCGNullDirectDisplay, CGDisplayIsActive(main) != 0,
+           let mode = CGDisplayCopyDisplayMode(main) {
+            return (main, mode)
+        }
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
+        let active = ids.prefix(Int(count))
+        if let builtIn = active.first(where: { CGDisplayIsBuiltin($0) != 0 }),
+           let mode = CGDisplayCopyDisplayMode(builtIn) {
+            return (builtIn, mode)
+        }
+        for candidate in active {
+            if let mode = CGDisplayCopyDisplayMode(candidate) {
+                return (candidate, mode)
+            }
+        }
+        return nil
+    }
+
+    private static func cappedUTF8Data(_ data: Data, maxBytes: Int = maxClipboardBytes) -> Data {
+        if data.count <= maxBytes { return data }
+        let base = data.startIndex
+        var end = maxBytes
+        while end > 0 && (data[base + end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        return Data(data[base..<(base + end)])
+    }
+
+    private func startClipboardMonitor() {
+        stopClipboardMonitor()
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        lastClipboardFromPhone = nil
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.pollPasteboard()
+        }
+        clipboardTimer = timer
+        timer.resume()
+    }
+
+    private func stopClipboardMonitor() {
+        clipboardTimer?.cancel()
+        clipboardTimer = nil
+    }
+
+    private func pollPasteboard() {
+        let pb = NSPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = currentCount
+        guard let text = pb.string(forType: .string), !text.isEmpty else { return }
+        guard text != lastClipboardFromPhone else { return }
+        lastClipboardFromPhone = nil
+        let payload = Self.cappedUTF8Data(Data(text.utf8))
+        guard !payload.isEmpty else { return }
+        transport.sendControl(ControlFrame(type: .clipboardSync, layoutRev: currentLayoutRev, seq: 0, payload: payload))
     }
 
     private func handleControl(_ frame: ControlFrame) {
@@ -272,7 +372,7 @@ final class KiriHostCoordinator {
                       (UInt32(frame.payload[1]) << 16) |
                       (UInt32(frame.payload[2]) << 8) |
                       UInt32(frame.payload[3])
-            let target = captureDisplayID, mirror = desiredLayout?.mirror == true, revision = currentLayoutRev
+            let target = captureDisplayID, mirror = effectiveMirrorActive, revision = currentLayoutRev
             Task {
                 let moved = await windows.bringWindowToDisplay(windowID: wid, targetDisplayID: target, mirror: mirror)
                 guard captureActive, currentLayoutRev == revision, captureDisplayID == target else { return }
@@ -291,6 +391,22 @@ final class KiriHostCoordinator {
         case .agentStop:
             input.releaseAll()
             transport.sendControl(ControlFrame(type: .agentStopAck, layoutRev: currentLayoutRev, seq: frame.seq))
+
+        case .clipboardSync:
+            if frame.flags == 1 {
+                let text = NSPasteboard.general.string(forType: .string) ?? ""
+                let payload = Self.cappedUTF8Data(Data(text.utf8))
+                transport.sendControl(ControlFrame(type: .clipboardSync, layoutRev: currentLayoutRev, seq: frame.seq, payload: payload))
+            } else {
+                let capped = Self.cappedUTF8Data(frame.payload)
+                guard let text = String(data: capped, encoding: .utf8) else { return }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                lastClipboardFromPhone = text
+                lastPasteboardChangeCount = pb.changeCount
+                hostLog("[KiriHost] Synced clipboard from phone (\(text.utf8.count) bytes)")
+            }
 
         default:
             break

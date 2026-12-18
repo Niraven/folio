@@ -26,6 +26,32 @@ class KiriProtocolTest {
     }
 
     @Test
+    fun clipboardSyncFrameRoundTripPreservesUtf8AndFlags() {
+        val text = "Hello Mac clipboard — 日本語 🚀"
+        val push = ControlFrame(
+            ControlType.CLIPBOARD_SYNC,
+            flags = 0,
+            layoutRev = 4,
+            seq = 12,
+            payload = text.toByteArray(Charsets.UTF_8)
+        )
+        val pushWire = push.encode()
+        assertEquals(0x50.toByte(), pushWire[4])
+        val (decodedPush, pushConsumed) = ControlFrame.decode(pushWire)!!
+        assertEquals(pushWire.size, pushConsumed)
+        assertEquals(push, decodedPush)
+        assertEquals(text, String(decodedPush.payload, Charsets.UTF_8))
+
+        val pull = ControlFrame(ControlType.CLIPBOARD_SYNC, flags = 1, layoutRev = 4, seq = 13)
+        val pullWire = pull.encode()
+        val (decodedPull, pullConsumed) = ControlFrame.decode(pullWire)!!
+        assertEquals(pullWire.size, pullConsumed)
+        assertEquals(pull, decodedPull)
+        assertEquals(1.toByte(), decodedPull.flags)
+        assertEquals(0, decodedPull.payload.size)
+    }
+
+    @Test
     fun fecRecoversAnySingleDroppedSliceIncludingShortTail() {
         val original = ByteArray(9500) { i -> ((i * 31 + 17) and 0xFF).toByte() }
         val packets = KiriFec.sliceFrame(

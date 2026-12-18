@@ -81,64 +81,69 @@ fun RemoteKeyboard(
             modifier = Modifier.padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            @Composable
+            fun KeyChip(label: String, armed: Boolean = false, enabled: Boolean = inputEnabled, onClick: () -> Unit) {
+                Box(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(KiriTheme.shapes.chip)
+                        .background(if (armed) colors.cobalt else colors.elevated)
+                        .border(
+                            1.dp,
+                            if (armed) colors.cobalt else colors.hairline,
+                            KiriTheme.shapes.chip
+                        )
+                        .clickable(enabled = enabled, onClick = onClick)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        style = KiriTheme.type.numericSmall,
+                        color = colors.ink
+                    )
+                }
+            }
+
             Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                @Composable
-                fun KeyChip(label: String, armed: Boolean = false, onClick: () -> Unit) {
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .clip(KiriTheme.shapes.chip)
-                            .background(if (armed) colors.cobalt else colors.elevated)
-                            .border(
-                                1.dp,
-                                if (armed) colors.cobalt else colors.hairline,
-                                KiriTheme.shapes.chip
-                            )
-                            .clickable(enabled = inputEnabled, onClick = onClick)
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = label,
-                            style = KiriTheme.type.numericSmall,
-                            color = colors.ink
-                        )
+                Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    KeyChip(if (dictating) "Cancel dictation" else "Dictate", armed = dictating, onClick = onDictate)
+                    val modItems = listOf(
+                        "⌘" to DeckModifier.CMD,
+                        "⌃" to DeckModifier.CTRL,
+                        "⌥" to DeckModifier.OPT,
+                        "⇧" to DeckModifier.SHIFT
+                    )
+                    for ((glyph, bit) in modItems) {
+                        val isArmed = DeckModifier.has(armedModifiers, bit)
+                        KeyChip(glyph, armed = isArmed) {
+                            armedModifiers = armedModifiers xor bit
+                        }
+                    }
+
+                    val navKeys = listOf(
+                        "Esc" to DeckKeycode.ESC,
+                        "Tab" to DeckKeycode.TAB,
+                        "⌫" to DeckKeycode.DELETE,
+                        "↵" to DeckKeycode.RETURN,
+                        "←" to DeckKeycode.LEFT_ARROW,
+                        "↑" to DeckKeycode.UP_ARROW,
+                        "↓" to DeckKeycode.DOWN_ARROW,
+                        "→" to DeckKeycode.RIGHT_ARROW
+                    )
+                    for ((label, code) in navKeys) {
+                        KeyChip(label) { sendSpecial(code) }
                     }
                 }
-
-                KeyChip(if (dictating) "Cancel dictation" else "Dictate", armed = dictating, onClick = onDictate)
-                val modItems = listOf(
-                    "⌘" to DeckModifier.CMD,
-                    "⌃" to DeckModifier.CTRL,
-                    "⌥" to DeckModifier.OPT,
-                    "⇧" to DeckModifier.SHIFT
-                )
-                for ((glyph, bit) in modItems) {
-                    val isArmed = DeckModifier.has(armedModifiers, bit)
-                    KeyChip(glyph, armed = isArmed) {
-                        armedModifiers = armedModifiers xor bit
-                    }
-                }
-
-                val navKeys = listOf(
-                    "Esc" to DeckKeycode.ESC,
-                    "Tab" to DeckKeycode.TAB,
-                    "⌫" to DeckKeycode.DELETE,
-                    "↵" to DeckKeycode.RETURN,
-                    "←" to DeckKeycode.LEFT_ARROW,
-                    "↑" to DeckKeycode.UP_ARROW,
-                    "↓" to DeckKeycode.DOWN_ARROW,
-                    "→" to DeckKeycode.RIGHT_ARROW
-                )
-                for ((label, code) in navKeys) {
-                    KeyChip(label) { sendSpecial(code) }
-                }
-
-                KeyChip("✕") { onClose() }
+                KeyChip("✕", enabled = true) { onClose() }
             }
 
             Row(

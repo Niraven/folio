@@ -2,6 +2,7 @@ package dev.kiri.video
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.util.Log
 import android.view.Surface
@@ -19,11 +20,19 @@ internal class LowLatencyVideoDecoder(
     private val viewport: VideoSize,
     private val targetRev: Int,
     private val onRendered: (Int, VideoSize?) -> Unit,
-    private val onFailure: () -> Unit
+    private val onFailure: () -> Unit,
+    private val onRequestIdr: (() -> Unit)? = null
 ) {
     private val pending = ArrayBlockingQueue<VideoFrame>(8)
     private val scheduled = AtomicBoolean()
     @Volatile private var closed = false
+    @Volatile private var awaitingKeyframe = false
+
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
+        }
+    }
 
     // All codec state belongs to the handler thread. A codec never spans layout revisions.
     private val inputs = ArrayDeque<Int>()
@@ -35,8 +44,16 @@ internal class LowLatencyVideoDecoder(
 
     fun submit(frame: VideoFrame) {
         if (closed) return
-        if (!pending.offer(frame)) {
+        if (awaitingKeyframe) {
             if (!frame.keyframe) return
+            awaitingKeyframe = false
+        }
+        if (!pending.offer(frame)) {
+            if (!frame.keyframe) {
+                awaitingKeyframe = true
+                onRequestIdr?.invoke()
+                return
+            }
             pending.clear()
             pending.offer(frame)
         }
@@ -84,6 +101,8 @@ internal class LowLatencyVideoDecoder(
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val format = MediaFormat.createVideoFormat(mime, viewport.width, viewport.height).apply {
             if (lowLatency) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(frame.bytes.size, viewport.width * viewport.height))
         }
         val dec = MediaCodec.createDecoderByType(mime)

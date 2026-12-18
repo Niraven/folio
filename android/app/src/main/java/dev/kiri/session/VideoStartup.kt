@@ -64,7 +64,8 @@ internal class VideoStartup {
     }
 
     // Recreate only after the retry budget has elapsed, or on an actual codec error.
-    // The next poll immediately requests a fresh keyframe on the replacement codec.
+    // Callers must invoke retry() before recreating the codec so the next poll re-sends
+    // RESIZE_DISPLAY alongside REQUEST_IDR instead of looping with resize=null.
     fun shouldRecreate(nowMs: Long): Boolean = connected && viewport != null &&
         (recreateAfterMs?.let { nowMs >= it } == true || (exhausted && nowMs >= dueMs))
 
