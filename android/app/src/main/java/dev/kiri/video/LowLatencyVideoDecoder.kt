@@ -42,6 +42,10 @@ internal class LowLatencyVideoDecoder(
     private var size: VideoSize? = null
     private var failures = 0
 
+    fun invalidateUntilKeyframe() {
+        awaitingKeyframe = true
+    }
+
     fun submit(frame: VideoFrame) {
         if (closed) return
         if (awaitingKeyframe) {

@@ -1001,6 +1001,8 @@ class KiriSessionService : Service() {
         val assembler = VideoAssembler()
         val buf = ByteArray(2048)
         val dp = DatagramPacket(buf, buf.size)
+        var lastLost = 0L
+        var lastLossIdrMs = 0L
         while (scope.isActive && link === current) {
             try {
                 dp.length = buf.size
@@ -1023,6 +1025,15 @@ class KiriSessionService : Service() {
             val frame = assembler.accept(pkt)
             current.framesStarted = assembler.framesStarted
             current.lost = assembler.lost
+            if (assembler.lost > lastLost) {
+                lastLost = assembler.lost
+                decoder?.invalidateUntilKeyframe()
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastLossIdrMs >= 180L) {
+                    lastLossIdrMs = nowMs
+                    requestIdrForCurrentLayout()
+                }
+            }
             if (frame == null) continue
             current.assembled.incrementAndGet()
             synchronized(this) {
