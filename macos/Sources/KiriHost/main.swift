@@ -102,6 +102,7 @@ final class KiriHostCoordinator {
             DispatchQueue.main.async {
                 self?.clientRevision = nil
                 self?.menuBar?.setConnection(live: true, peerName: "Paired phone")
+                self?.sendHostCapabilities()
                 self?.startClipboardMonitor()
             }
         }
@@ -156,6 +157,23 @@ final class KiriHostCoordinator {
         }
         app.run()
         transport.stop()
+    }
+
+    private func sendHostCapabilities() {
+        struct HostCaps: Encodable {
+            let os: String
+            let name: String
+            let caps: [String]
+        }
+        let hostName = Host.current().localizedName ?? "Mac"
+        let payload = HostCaps(
+            os: "macos",
+            name: hostName,
+            caps: ["mirror", "virtual_display", "audio_down", "mic_up", "skydive", "clipboard", "windows"]
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            transport.sendControl(ControlFrame(type: .pairAck, layoutRev: currentLayoutRev, seq: 0, payload: data))
+        }
     }
 
     private func waitForScreenRecording() async -> Bool {

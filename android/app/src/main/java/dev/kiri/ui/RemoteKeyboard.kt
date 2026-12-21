@@ -38,12 +38,13 @@ internal fun textKeys(text: String, modifiers: Int = DeckModifier.NONE): List<De
 internal fun specialKeyChord(keycode: Int, modifiers: Int): List<DeckKey> =
     DeckKey(keycode = keycode, modifiers = modifiers).taps()
 
-/** Calm obsidian Mac keybar + on-demand text sender. */
+/** Calm obsidian keybar + on-demand text sender (macOS & Linux aware). */
 @Composable
 fun RemoteKeyboard(
     modifier: Modifier = Modifier,
     inputEnabled: Boolean,
     dictating: Boolean,
+    isLinux: Boolean = false,
     onDictate: () -> Unit,
     onKey: (DeckKey) -> Unit,
     onClose: () -> Unit = {}
@@ -116,12 +117,21 @@ fun RemoteKeyboard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     KeyChip(if (dictating) "Cancel dictation" else "Dictate", armed = dictating, onClick = onDictate)
-                    val modItems = listOf(
-                        "⌘" to DeckModifier.CMD,
-                        "⌃" to DeckModifier.CTRL,
-                        "⌥" to DeckModifier.OPT,
-                        "⇧" to DeckModifier.SHIFT
-                    )
+                    val modItems = if (isLinux) {
+                        listOf(
+                            "Super" to DeckModifier.CMD,
+                            "Ctrl" to DeckModifier.CTRL,
+                            "Alt" to DeckModifier.OPT,
+                            "Shift" to DeckModifier.SHIFT
+                        )
+                    } else {
+                        listOf(
+                            "⌘" to DeckModifier.CMD,
+                            "⌃" to DeckModifier.CTRL,
+                            "⌥" to DeckModifier.OPT,
+                            "⇧" to DeckModifier.SHIFT
+                        )
+                    }
                     for ((glyph, bit) in modItems) {
                         val isArmed = DeckModifier.has(armedModifiers, bit)
                         KeyChip(glyph, armed = isArmed) {
@@ -158,9 +168,19 @@ fun RemoteKeyboard(
                     placeholder = {
                         Text(
                             if (armedModifiers != DeckModifier.NONE) {
-                                "Key with ${DeckModifier.glyphs(armedModifiers)}…"
+                                val modText = if (isLinux) {
+                                    buildList {
+                                        if (DeckModifier.has(armedModifiers, DeckModifier.CTRL)) add("Ctrl")
+                                        if (DeckModifier.has(armedModifiers, DeckModifier.OPT)) add("Alt")
+                                        if (DeckModifier.has(armedModifiers, DeckModifier.SHIFT)) add("Shift")
+                                        if (DeckModifier.has(armedModifiers, DeckModifier.CMD)) add("Super")
+                                    }.joinToString("+")
+                                } else {
+                                    DeckModifier.glyphs(armedModifiers)
+                                }
+                                "Key with $modText…"
                             } else {
-                                "Type to Mac…"
+                                if (isLinux) "Type to Linux…" else "Type to Mac…"
                             },
                             color = colors.inkFaint,
                             style = KiriTheme.type.body

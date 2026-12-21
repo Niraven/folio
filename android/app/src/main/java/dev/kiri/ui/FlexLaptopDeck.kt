@@ -147,6 +147,7 @@ object DeckKeycode {
     const val SHIFT_KEY = 56
     const val OPT_KEY = 58
     const val CTRL_KEY = 59
+    const val RIGHT_OPT_KEY = 61
     const val RETURN = 36
     const val TAB = 48
     const val LEFT_ARROW = 123

@@ -15,6 +15,7 @@ import android.os.Build
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.view.HapticFeedbackConstants
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -23,16 +24,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -58,6 +67,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -80,13 +90,15 @@ import com.google.android.gms.common.GoogleApiAvailability
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.kiri.audio.MicRoute
 import dev.kiri.posture.PostureEngine
 import dev.kiri.posture.PostureGeometry
 import dev.kiri.protocol.*
+import dev.kiri.session.HostRegistry
 import dev.kiri.session.KiriSessionService
 import dev.kiri.session.ReconnectWindow
+import dev.kiri.session.SavedHost
 import dev.kiri.session.SessionTelemetry
-import dev.kiri.session.initialPairingHost
 import dev.kiri.session.pairingRetryHost
 import dev.kiri.session.phoneTailscaleHint
 import dev.kiri.session.tailscaleIpv4
@@ -126,6 +138,8 @@ class MainActivity : ComponentActivity() {
     private val reconnectWindow = ReconnectWindow()
     private var reconnectJob: Job? = null
     private val pairingPrefs by lazy { getSharedPreferences("pairing", MODE_PRIVATE) }
+    private val hostRegistry by lazy { HostRegistry(pairingPrefs) }
+    private var savedHosts by mutableStateOf<List<SavedHost>>(emptyList())
     private var hostDraft by mutableStateOf("")
     private var phoneHint by mutableStateOf<String?>(null)
     private var scanMessage by mutableStateOf<String?>(null)
@@ -274,10 +288,23 @@ class MainActivity : ComponentActivity() {
         retryGeneration++
         wasConnected = false
         activeHost = host
-        pairingPrefs.edit().putString("mac_host", host).apply()
+        hostRegistry.selectHost(host)
+        if (hostRegistry.findByIp(host) == null) {
+            savedHosts = hostRegistry.upsertHost(SavedHost(name = "", ip = host, osHint = "macos"))
+        }
         reconnectWindow.open(nowMs())
         reconnecting = false
         svc.connect(host)
+    }
+
+    /** Switch to a saved host in 1 tap (from ConnectPanel or mid-session Controls dropdown). */
+    private fun switchToHost(host: SavedHost) {
+        if (tailscaleIpv4(host.ip) == null) return
+        hostDraft = host.ip
+        scanMessage = null
+        hostRegistry.selectHost(host.ip)
+        val svc = session ?: return
+        startSession(svc, host.ip)
     }
 
     /**
@@ -293,6 +320,14 @@ class MainActivity : ComponentActivity() {
         if (recognizer != null && !svc.dictationReady(telemetry)) cancelDictation()
         telemetry = state
         if (state.connected) {
+            if (state.hostAddress.isNotBlank() && state.hostCaps.name.isNotBlank()) {
+                val existing = savedHosts.firstOrNull { it.ip == state.hostAddress }
+                if (existing == null || existing.name != state.hostCaps.name || !existing.osHint.equals(state.hostCaps.os, ignoreCase = true)) {
+                    savedHosts = hostRegistry.upsertHost(
+                        SavedHost(name = state.hostCaps.name, ip = state.hostAddress, osHint = state.hostCaps.os)
+                    )
+                }
+            }
             stopRetryLoop()
             // A TCP accept without a pong must not reset the backoff ladder.
             if (state.rttMs > 0f) {
@@ -426,6 +461,7 @@ class MainActivity : ComponentActivity() {
     private fun pastePhoneToMac() {
         val svc = session ?: return
         val text = readPhoneClipboard()
+        val mod = if (telemetry.hostCaps.isLinux) DeckModifier.CTRL else DeckModifier.CMD
         lifecycleScope.launch {
             if (text != null) {
                 lastSyncedClipboard = text
@@ -433,19 +469,20 @@ class MainActivity : ComponentActivity() {
                 delay(60L)
             }
             val rev = telemetry.activeLayoutRev
-            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, DeckModifier.CMD, isDown = true), rev, 0))
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, mod, isDown = true), rev, 0))
             delay(25L)
-            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, DeckModifier.CMD, isDown = false), rev, 0))
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.V, mod, isDown = false), rev, 0))
         }
     }
 
     private fun copyFromMac() {
         val svc = session ?: return
+        val mod = if (telemetry.hostCaps.isLinux) DeckModifier.CTRL else DeckModifier.CMD
         lifecycleScope.launch {
             val rev = telemetry.activeLayoutRev
-            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, DeckModifier.CMD, isDown = true), rev, 0))
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, mod, isDown = true), rev, 0))
             delay(25L)
-            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, DeckModifier.CMD, isDown = false), rev, 0))
+            svc.sendControlFrame(DeckWire.keyFrame(DeckKey(DeckKeycode.C, mod, isDown = false), rev, 0))
             delay(180L)
             svc.pullMacClipboard()
         }
@@ -464,7 +501,7 @@ class MainActivity : ComponentActivity() {
         hostDraft = ""
         scanMessage = null
         // An empty saved value suppresses the private build preset too.
-        pairingPrefs.edit().putString("mac_host", "").apply()
+        hostRegistry.selectHost("")
     }
 
     private fun scanHost() {
@@ -541,7 +578,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         userDisconnected = savedInstanceState?.getBoolean("user_disconnected", false) ?: false
-        hostDraft = initialPairingHost(pairingPrefs.getString("mac_host", null), BuildConfig.MAC_IP)
+        savedHosts = hostRegistry.loadHosts()
+        hostDraft = hostRegistry.activeHostIp(BuildConfig.MAC_IP)
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
         startForegroundService(intent)
@@ -570,17 +608,21 @@ class MainActivity : ComponentActivity() {
                 FolioRootScreen(
                     geometry = geometry,
                     telemetry = telemetry,
+                    savedHosts = savedHosts,
+                    activeHostIp = activeHost ?: hostDraft,
                     inbound = inbound,
                     pairingPanel = {
                         ConnectPanel(
                             state = telemetry,
                             host = hostDraft,
+                            savedHosts = savedHosts,
                             phoneHint = phoneHint,
                             reconnecting = reconnecting,
                             attempted = activeHost != null,
                             canConnect = session != null,
                             scanning = scanning,
                             scanMessage = scanMessage,
+                            onSelectHost = ::switchToHost,
                             onEdit = ::editHost,
                             onForget = ::forgetHost,
                             onScan = ::scanHost,
@@ -595,13 +637,15 @@ class MainActivity : ComponentActivity() {
                     },
                     onMic = ::toggleMic,
                     onSkydive = { useMic(skydive = true) },
+                    onVoiceVoxtype = { sendMacShortcut(DeckKeycode.RIGHT_OPT_KEY, DeckModifier.OPT) },
+                    onSwitchHost = ::switchToHost,
                     dictating = recognizer != null,
                     onDictate = ::toggleDictation,
                     onCancelDictation = ::cancelDictation,
                     onAudio = {
                         session?.let { svc ->
                             micMessage = if (svc.setSystemAudio(!svc.telemetry.value.audioPlaying)) null
-                                else "Mac audio unavailable. Wait for video and mute the microphone, then try again."
+                                else "Host audio unavailable. Wait for video and mute the microphone, then try again."
                         }
                     },
                     onCancel = ::disconnectSession,
@@ -622,8 +666,20 @@ class MainActivity : ComponentActivity() {
                     onPointer = { session?.sendPointer(it) },
                     onControl = { session?.sendControlFrame(it) },
                     onRelease = { session?.releaseAllInput() },
-                    onSpotlight = { sendMacShortcut(DeckKeycode.SPACE, DeckModifier.CMD) },
-                    onAppSwitch = { sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD) },
+                    onSpotlight = {
+                        if (telemetry.hostCaps.isLinux) {
+                            sendMacShortcut(DeckKeycode.CMD_KEY, DeckModifier.CMD)
+                        } else {
+                            sendMacShortcut(DeckKeycode.SPACE, DeckModifier.CMD)
+                        }
+                    },
+                    onAppSwitch = {
+                        if (telemetry.hostCaps.isLinux) {
+                            sendMacShortcut(DeckKeycode.TAB, DeckModifier.OPT)
+                        } else {
+                            sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD)
+                        }
+                    },
                     onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
                     onPasteToMac = ::pastePhoneToMac,
                     onCopyFromMac = ::copyFromMac
@@ -682,12 +738,16 @@ class MainActivity : ComponentActivity() {
 private fun FolioRootScreen(
     geometry: PostureGeometry?,
     telemetry: SessionTelemetry,
+    savedHosts: List<SavedHost>,
+    activeHostIp: String,
     inbound: ControlFrame?,
     pairingPanel: @Composable () -> Unit,
     micMessage: String?,
     onDismissMicMessage: () -> Unit,
     onMic: () -> Unit,
     onSkydive: () -> Unit,
+    onVoiceVoxtype: () -> Unit,
+    onSwitchHost: (SavedHost) -> Unit,
     dictating: Boolean,
     onDictate: () -> Unit,
     onCancelDictation: () -> Unit,
@@ -755,9 +815,11 @@ private fun FolioRootScreen(
     val pause = { onControl(ControlFrame(ControlType.AGENT_PAUSE, layoutRev = rev)) }
     val stop = { onControl(ControlFrame(ControlType.AGENT_STOP, layoutRev = rev)) }
     val switcher = rememberWindowSwitcherController(onControl) { rev }
-    val modeLabel = if (mirror) "Mirroring Mac" else "Fold desktop"
+    val resolvedHostName = telemetry.hostCaps.name.ifBlank {
+        savedHosts.firstOrNull { it.ip == activeHostIp }?.name
+            ?: if (telemetry.hostCaps.isLinux) "Linux" else "Mac"
+    }
     val statusSummary = buildList {
-        add(modeLabel)
         telemetry.visibleSize?.let { add("${it.width}×${it.height}") }
         if (telemetry.rttMs > 0f) add("${telemetry.rttMs.roundToInt()}ms")
         if (telemetry.fps > 0) add("${telemetry.fps}fps")
@@ -801,6 +863,23 @@ private fun FolioRootScreen(
                     pairingPanel()
                 }
                 if (telemetry.connected) {
+                    // Top-center ambient Listening ● / Arming… glass pill
+                    val showListeningPill = telemetry.micTransmitting || telemetry.skydiveArming
+                    AnimatedVisibility(
+                        visible = showListeningPill,
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 14.dp),
+                        enter = fadeIn(tween(130)) +
+                            scaleIn(spring(dampingRatio = 0.72f, stiffness = 420f), initialScale = 0.88f) +
+                            slideInVertically(spring(dampingRatio = 0.72f, stiffness = 420f)) { -it / 2 },
+                        exit = fadeOut(tween(110)) +
+                            scaleOut(tween(120), targetScale = 0.90f) +
+                            slideOutVertically(tween(120)) { -it / 2 }
+                    ) {
+                        ListeningAmbientPill(
+                            micRoute = telemetry.micRoute,
+                            skydiveArming = telemetry.skydiveArming
+                        )
+                    }
                     AnimatedVisibility(
                         visible = zoom.isZoomed,
                         modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
@@ -821,6 +900,10 @@ private fun FolioRootScreen(
                     }
                     SessionControls(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                        hostName = resolvedHostName,
+                        hostCaps = telemetry.hostCaps,
+                        savedHosts = savedHosts,
+                        activeHostIp = activeHostIp,
                         statusSummary = statusSummary,
                         streamHealthy = ready,
                         inputMode = inputMode,
@@ -856,6 +939,8 @@ private fun FolioRootScreen(
                         },
                         onMic = onMic,
                         onSkydive = onSkydive,
+                        onVoiceVoxtype = onVoiceVoxtype,
+                        onSwitchHost = onSwitchHost,
                         onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
                         onWindows = { windowsOpen = true },
                         onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
@@ -872,6 +957,7 @@ private fun FolioRootScreen(
                         DisposableEffect(Unit) { onDispose { onCancelDictation() } }
                         RemoteKeyboard(
                             dictating = dictating,
+                            isLinux = telemetry.hostCaps.isLinux,
                             onDictate = onDictate,
                             modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
                             inputEnabled = ready && telemetry.decodedLayoutRev == rev,
@@ -884,7 +970,12 @@ private fun FolioRootScreen(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(16.dp)
+                                .padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    top = if (showListeningPill) 60.dp else 16.dp,
+                                    bottom = 16.dp
+                                )
                                 .widthIn(max = 420.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -1079,6 +1170,65 @@ private fun MacSurface(
 }
 
 @Composable
+private fun ListeningAmbientPill(
+    micRoute: MicRoute,
+    skydiveArming: Boolean
+) {
+    val colors = KiriTheme.colors
+    val dotColor = when {
+        skydiveArming -> colors.cobalt
+        micRoute == MicRoute.ROUTED -> colors.live
+        micRoute == MicRoute.STARTING -> colors.cobalt
+        else -> colors.arm
+    }
+    val label = when {
+        skydiveArming -> "Arming…"
+        micRoute == MicRoute.ROUTED -> "Listening"
+        micRoute == MicRoute.STARTING -> "Connecting mic…"
+        else -> "Mic route lost"
+    }
+    val pulseTransition = rememberInfiniteTransition(label = "AmbientListeningPulse")
+    val pulse by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 720),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ListeningDotPulse"
+    )
+    Row(
+        modifier = Modifier
+            .clip(KiriTheme.shapes.capsule)
+            .background(Color(0xFF0A0D14).copy(alpha = 0.88f))
+            .border(1.dp, dotColor.copy(alpha = 0.42f), KiriTheme.shapes.capsule)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .graphicsLayer {
+                    alpha = pulse
+                    val s = 0.85f + 0.25f * pulse
+                    scaleX = s
+                    scaleY = s
+                }
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Text(
+            text = label,
+            style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+            color = colors.ink,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
 private fun ZoomResetChip(
     scale: Float,
     onReset: () -> Unit,
@@ -1105,12 +1255,14 @@ private fun ZoomResetChip(
 private fun ConnectPanel(
     state: SessionTelemetry,
     host: String,
+    savedHosts: List<SavedHost>,
     phoneHint: String?,
     reconnecting: Boolean,
     attempted: Boolean,
     canConnect: Boolean,
     scanning: Boolean,
     scanMessage: String?,
+    onSelectHost: (SavedHost) -> Unit,
     onEdit: (String) -> Unit,
     onForget: () -> Unit,
     onScan: () -> Unit,
@@ -1120,6 +1272,7 @@ private fun ConnectPanel(
     val colors = KiriTheme.colors
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     val valid = tailscaleIpv4(host) != null
     val statusDot = when {
         state.connecting -> colors.cobalt
@@ -1127,47 +1280,115 @@ private fun ConnectPanel(
         else -> colors.inkFaint
     }
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = colors.surface,
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surface.copy(alpha = 0.96f),
         modifier = Modifier
             .safeDrawingPadding()
             .padding(16.dp)
-            .widthIn(max = 368.dp)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+            .widthIn(max = 380.dp)
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(20.dp))
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(6.dp).clip(CircleShape).background(statusDot))
                 Text("FOLIO", style = KiriTheme.type.label, color = colors.inkDim)
             }
+            if (savedHosts.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    for (saved in savedHosts) {
+                        val isSelected = saved.ip == host
+                        val interaction = remember { MutableInteractionSource() }
+                        val pressed by interaction.collectIsPressedAsState()
+                        val pressScale by animateFloatAsState(
+                            if (pressed) 0.93f else 1f,
+                            spring(dampingRatio = 0.62f, stiffness = 520f),
+                            label = "HostChipPress"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                .clip(KiriTheme.shapes.capsule)
+                                .background(
+                                    when {
+                                        pressed -> colors.elevated
+                                        isSelected -> colors.cobalt.copy(alpha = 0.24f)
+                                        else -> colors.elevated.copy(alpha = 0.72f)
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isSelected) colors.cobalt.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
+                                    KiriTheme.shapes.capsule
+                                )
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                    enabled = canConnect && !scanning,
+                                    role = Role.Button
+                                ) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    keyboard?.hide()
+                                    focus.clearFocus()
+                                    onSelectHost(saved)
+                                }
+                                .padding(horizontal = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) colors.cobalt else colors.inkFaint)
+                            )
+                            Text(
+                                text = "${saved.name} · ${saved.osLabel}",
+                                style = KiriTheme.type.body.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                ),
+                                color = colors.ink,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
             Text(
                 text = when {
-                    reconnecting && state.connecting -> "Reconnecting to Mac…"
-                    state.connecting -> "Connecting to Mac…"
-                    reconnecting -> "Mac unreachable. Reconnecting…"
-                    attempted -> "Can’t reach your Mac"
-                    else -> "Pair with your Mac"
+                    reconnecting && state.connecting -> "Reconnecting…"
+                    state.connecting -> "Connecting…"
+                    reconnecting -> "Host unreachable. Reconnecting…"
+                    attempted -> "Can’t reach host"
+                    else -> "Connect to a machine"
                 },
                 style = MaterialTheme.typography.headlineSmall,
                 color = colors.ink
             )
             Text(
                 text = if (attempted && !state.connecting) {
-                    "Check the Mac address in Tailscale and confirm Folio is running on your Mac."
+                    "Check the host address in Tailscale and confirm Folio is running on that machine."
                 } else {
-                    "Open Tailscale on both devices. Enter your phone’s Tailscale IPv4 in Folio on your Mac. Verify both addresses in Tailscale."
+                    "Tap a saved machine above for 1-tap connect, or enter a Tailscale IPv4 / scan QR to add a new host."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.inkDim
             )
             if (phoneHint != null) {
-                Text("Phone address hint: $phoneHint", color = colors.ink, style = KiriTheme.type.numeric)
+                Text("Phone Tailscale IP: $phoneHint", color = colors.ink, style = KiriTheme.type.numeric)
             }
             OutlinedTextField(
                 value = host,
                 onValueChange = onEdit,
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Mac Tailscale IPv4") },
+                label = { Text("Host Tailscale IPv4") },
                 placeholder = { Text("Type or paste the address") },
                 textStyle = KiriTheme.type.numeric,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -1177,7 +1398,7 @@ private fun ConnectPanel(
                 supportingText = if (host.isNotEmpty() && !valid) {
                     { Text("Use four numbers in 100.64.0.0–100.127.255.255, with no leading zeros or spaces.") }
                 } else if (host.isEmpty()) {
-                    { Text("Use the address or QR shown by Folio on your Mac.") }
+                    { Text("Use the address or QR shown by Folio on your host.") }
                 } else null
             )
             if (scanMessage != null) Text(scanMessage, style = MaterialTheme.typography.bodyMedium, color = colors.inkDim)
@@ -1194,7 +1415,7 @@ private fun ConnectPanel(
                     Text(if (scanning) "Scanning…" else "Scan QR")
                 }
                 TextButton(onClick = onForget) {
-                    Text("Forget Mac")
+                    Text("Forget host")
                 }
             }
             if (reconnecting || state.connecting) {

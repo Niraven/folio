@@ -72,7 +72,8 @@ data class SessionTelemetry(
     val micError: String? = null,
     val micRoute: MicRoute = MicRoute.OFF,
     val macAccessibilityMissing: Boolean = false,
-    val skydiveArming: Boolean = false
+    val skydiveArming: Boolean = false,
+    val hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS
 )
 
 /** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
@@ -880,6 +881,11 @@ class KiriSessionService : Service() {
     private fun handleControlFrame(frame: ControlFrame) {
         var forwarded = frame
         when (frame.type) {
+            ControlType.PAIR_ACK -> {
+                val parsed = HostCapabilities.fromPairAckJson(frame.payload)
+                _telemetry.update { it.copy(hostCaps = parsed) }
+            }
+
             ControlType.HEARTBEAT_PONG -> onHeartbeatPong(frame.seq, frame.flags)
 
             // Symmetric liveness: answer pings if a host ever probes us first.
