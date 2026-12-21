@@ -241,4 +241,29 @@ class VideoAssemblerTest {
         assertNull(a2.accept(badTail))
         assertNull(a2.accept(full1152))
     }
+
+    @Test fun layoutRevChangeResetsSequenceFloorAndDeliversRestartedFrames() {
+        val assembler = VideoAssembler()
+        val oldFrame = ByteArray(2800) { (it * 3).toByte() }
+        val newFrame0 = ByteArray(2800) { (it * 5 + 1).toByte() }
+        val newFrame1 = ByteArray(2800) { (it * 7 + 2).toByte() }
+
+        val oldPkts = KiriFec.sliceFrame(oldFrame, MediaFlags.HEVC, layoutRev = 1, frameSeq = 500, timestampUs = 1000L, includeParity = true)
+        val deliveredOld = oldPkts.mapNotNull(assembler::accept).single()
+        assertEquals(1, deliveredOld.rev)
+        assertEquals(500, deliveredOld.seq)
+
+        // Host resets frame sequence back to 0 on layoutRev 2; must not drop as stale.
+        val rev2Pkts0 = KiriFec.sliceFrame(newFrame0, MediaFlags.HEVC, layoutRev = 2, frameSeq = 0, timestampUs = 2000L, includeParity = true)
+        val deliveredNew0 = rev2Pkts0.mapNotNull(assembler::accept).single()
+        assertEquals(2, deliveredNew0.rev)
+        assertEquals(0, deliveredNew0.seq)
+        assertArrayEquals(newFrame0, deliveredNew0.bytes)
+
+        val rev2Pkts1 = KiriFec.sliceFrame(newFrame1, MediaFlags.HEVC, layoutRev = 2, frameSeq = 1, timestampUs = 3000L, includeParity = true)
+        val deliveredNew1 = rev2Pkts1.mapNotNull(assembler::accept).single()
+        assertEquals(2, deliveredNew1.rev)
+        assertEquals(1, deliveredNew1.seq)
+        assertArrayEquals(newFrame1, deliveredNew1.bytes)
+    }
 }

@@ -289,7 +289,7 @@ class WindowSwitcherController(
             _state.value.copy(
                 phase = WindowSwitcherState.Phase.Failed,
                 pendingWindowID = null,
-                failure = "Unreadable window list from the Mac"
+                failure = "Unreadable window list from the host"
             )
         } else {
             _state.value.withSnapshot(snapshot)
@@ -337,11 +337,12 @@ class WindowSwitcherController(
 @Composable
 fun rememberWindowSwitcherController(
     send: (ControlFrame) -> Unit,
+    key: Any = Unit,
     layoutRev: () -> Int = { 0 }
 ): WindowSwitcherController {
     val latestSend by rememberUpdatedState(send)
     val latestLayoutRev by rememberUpdatedState(layoutRev)
-    return remember {
+    return remember(key) {
         WindowSwitcherController(
             send = { frame -> latestSend(frame) },
             layoutRev = { latestLayoutRev() }
@@ -370,7 +371,8 @@ fun WindowSwitcherSheet(
     visible: Boolean,
     controller: WindowSwitcherController,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hostLabel: String = "Mac"
 ) {
     if (!visible) return
     val state by controller.state.collectAsState()
@@ -414,7 +416,8 @@ fun WindowSwitcherSheet(
             }
         },
         onDismiss = onDismiss,
-        modifier = modifier
+        modifier = modifier,
+        hostLabel = hostLabel
     )
 }
 
@@ -430,7 +433,8 @@ fun WindowSwitcherSheet(
     onRequestWindows: () -> Unit,
     onBringWindow: (KiriWindowEntry) -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hostLabel: String = "Mac"
 ) {
     if (!visible) return
 
@@ -480,23 +484,25 @@ fun WindowSwitcherSheet(
             modifier = modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 12.dp)
         ) {
             SheetHeader(
                 state = state,
+                hostLabel = hostLabel,
                 onRefresh = onRequestWindows
             )
 
             Spacer(Modifier.height(10.dp))
 
             when (state.phase) {
-                WindowSwitcherState.Phase.Loading -> LoadingRow()
+                WindowSwitcherState.Phase.Loading -> LoadingRow(hostLabel = hostLabel)
                 WindowSwitcherState.Phase.Failed -> FailedRow(
                     reason = state.failure ?: "Could not load the window list",
                     onRetry = onRequestWindows
                 )
-                WindowSwitcherState.Phase.Idle -> HintRow("Open the switcher to load Mac windows")
+                WindowSwitcherState.Phase.Idle -> HintRow("Open the switcher to load $hostLabel windows")
                 WindowSwitcherState.Phase.Ready -> if (state.failure != null) {
                     FailedRow(reason = state.failure, onRetry = {
                         val entry = state.windows.firstOrNull { it.windowID == state.retryWindowID && state.canBring(it) }
@@ -511,7 +517,7 @@ fun WindowSwitcherSheet(
                         Spacer(Modifier.height(10.dp))
                     }
                     if (state.windows.isEmpty()) {
-                        HintRow(if (state.phase == WindowSwitcherState.Phase.Ready) "No windows are open on the Mac" else "No windows in the last list")
+                        HintRow(if (state.phase == WindowSwitcherState.Phase.Ready) "No windows are open on $hostLabel" else "No windows in the last list")
                     } else {
                         OutlinedTextField(
                             value = query,
@@ -568,6 +574,7 @@ fun WindowSwitcherSheet(
 @Composable
 private fun SheetHeader(
     state: WindowSwitcherState,
+    hostLabel: String,
     onRefresh: () -> Unit
 ) {
     Row(
@@ -584,14 +591,14 @@ private fun SheetHeader(
             val subtitle = when {
                 state.phase == WindowSwitcherState.Phase.Ready ->
                     buildString {
-                        append("${state.windows.size} open on Mac")
+                        append("${state.windows.size} open on $hostLabel")
                         if (state.frontmostAppName.isNotBlank()) {
                             append(" · front ${state.frontmostAppName}")
                         }
                     }
-                state.phase == WindowSwitcherState.Phase.Loading -> "Asking the Mac…"
+                state.phase == WindowSwitcherState.Phase.Loading -> "Asking $hostLabel…"
                 state.phase == WindowSwitcherState.Phase.Failed -> "Window list unavailable"
-                else -> "Mac window list"
+                else -> "$hostLabel window list"
             }
             Text(
                 subtitle,
@@ -621,7 +628,7 @@ private fun SheetHeader(
 }
 
 @Composable
-private fun LoadingRow() {
+private fun LoadingRow(hostLabel: String) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -636,7 +643,7 @@ private fun LoadingRow() {
             strokeWidth = 2.dp
         )
         Text(
-            "Reading open windows from the Mac",
+            "Reading open windows from $hostLabel",
             color = WsInkSecondary,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace

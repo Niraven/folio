@@ -47,6 +47,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+/** High-frequency stream statistics collected only inside the expanded controls popover or waiting panel. */
+data class StreamStats(
+    val rttMs: Float = 0f,
+    val fps: Int = 0,
+    val videoPackets: Long = 0,
+    val assembledFrames: Long = 0,
+    val lostFrames: Int = 0,
+    val renderedFrames: Long = 0,
+    val fecRecoveredFrames: Int = 0
+)
+
 /** Live instrument telemetry surfaced to the Compose status strip. */
 data class SessionTelemetry(
     val connectionId: Int = 0,
@@ -73,7 +84,8 @@ data class SessionTelemetry(
     val micRoute: MicRoute = MicRoute.OFF,
     val macAccessibilityMissing: Boolean = false,
     val skydiveArming: Boolean = false,
-    val hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS
+    val hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS,
+    val pongReceived: Boolean = false
 )
 
 /** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
@@ -133,6 +145,7 @@ internal fun acceptsSystemAudio(state: SessionTelemetry, packet: MediaPacket): B
 /** Accessed under the service lock; publish with other counters, not per recovery. */
 internal class VideoRecoveryCounter {
     private var recovered = 0
+    val count: Int get() = recovered
     fun record() { recovered++ }
     fun publish(state: SessionTelemetry): SessionTelemetry = state.copy(fecRecoveredFrames = recovered)
 }
@@ -308,6 +321,10 @@ class KiriSessionService : Service() {
     private val _telemetry = MutableStateFlow(SessionTelemetry())
     val telemetry: StateFlow<SessionTelemetry> = _telemetry.asStateFlow()
 
+    private val _streamStats = MutableStateFlow(StreamStats())
+    /** High-frequency volatile stats (RTT, FPS, packet/frame counters) kept out of root [telemetry]. */
+    val streamStats: StateFlow<StreamStats> = _streamStats.asStateFlow()
+
     private val _windowSnapshot = MutableStateFlow<WindowSnapshot?>(null)
     /** Latest host macOS window list, refreshed by [requestWindowList]. */
     val windowSnapshot: StateFlow<WindowSnapshot?> = _windowSnapshot.asStateFlow()
@@ -422,11 +439,12 @@ class KiriSessionService : Service() {
      * inherits a hot uplink).
      */
     @Synchronized
-    fun connect(host: String) {
+    fun connect(host: String, initialCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS) {
         val address = tailscaleIpv4(host) ?: return
         disconnect()
         val id = attempt
-        _telemetry.update { it.copy(connecting = true, hostAddress = host) }
+        _streamStats.value = StreamStats()
+        _telemetry.update { it.copy(connecting = true, hostAddress = host, hostCaps = initialCaps, pongReceived = false) }
         scope.launch {
             var socket: Socket? = null
             var media: DatagramSocket? = null
@@ -508,6 +526,9 @@ class KiriSessionService : Service() {
         decoder?.release()
         decoder = null
         startup.restart()
+        _streamStats.update {
+            it.copy(videoPackets = 0, assembledFrames = 0, lostFrames = 0, renderedFrames = 0, fecRecoveredFrames = 0)
+        }
         _telemetry.update {
             it.copy(
                 decodedLayoutRev = 0,
@@ -956,9 +977,13 @@ class KiriSessionService : Service() {
             }
             return
         }
-        _telemetry.update {
+        _streamStats.update {
             val smoothed = if (it.rttMs <= 0f) sampleMs else it.rttMs * 0.8f + sampleMs * 0.2f
-            it.copy(rttMs = smoothed.coerceAtLeast(0.1f), macAccessibilityMissing = axMissing)
+            it.copy(rttMs = smoothed.coerceAtLeast(0.1f))
+        }
+        val current = _telemetry.value
+        if (!current.pongReceived || current.macAccessibilityMissing != axMissing) {
+            _telemetry.update { it.copy(pongReceived = true, macAccessibilityMissing = axMissing) }
         }
     }
 
@@ -1023,7 +1048,7 @@ class KiriSessionService : Service() {
             val fps = (count * 1_000_000_000L / elapsed).toInt()
             framesInWindow.set(0)
             frameWindowStartNs.set(now)
-            _telemetry.update { it.copy(fps = fps) }
+            _streamStats.update { it.copy(fps = fps) }
         }
     }
 
@@ -1052,14 +1077,24 @@ class KiriSessionService : Service() {
                 val action = if (decoder != null) startup.poll(now, current.framesStarted) else null
                 if (action != null || now - current.lastReportMs >= 1000) {
                     current.lastReportMs = now
-                    _telemetry.update {
-                        current.recovery.publish(it).copy(videoPackets = current.packets.get(), assembledFrames = current.assembled.get(),
-                            lostFrames = current.lost, renderedFrames = current.rendered.get(),
-                            videoStalled = it.videoStalled || startup.exhausted)
+                    val packets = current.packets.get()
+                    val assembled = current.assembled.get()
+                    val rendered = current.rendered.get()
+                    val lost = current.lost
+                    val fec = current.recovery.count
+                    _streamStats.update {
+                        it.copy(
+                            videoPackets = packets,
+                            assembledFrames = assembled,
+                            lostFrames = lost,
+                            renderedFrames = rendered,
+                            fecRecoveredFrames = fec
+                        )
                     }
-                    val state = telemetry.value
-                    Log.d(TAG, "packets=${state.videoPackets} assembled=${state.assembledFrames} " +
-                        "lost=${state.lostFrames} fec=${state.fecRecoveredFrames} rendered=${state.renderedFrames}")
+                    if (startup.exhausted && !_telemetry.value.videoStalled) {
+                        _telemetry.update { it.copy(videoStalled = true) }
+                    }
+                    Log.d(TAG, "packets=$packets assembled=$assembled lost=$lost fec=$fec rendered=$rendered")
                 }
                 action
             }
@@ -1085,15 +1120,15 @@ class KiriSessionService : Service() {
         // Control channel silent past the heartbeat budget -> latency is unknown, not stale.
         val lastInbound = lastInboundAtNs.get()
         val silent = lastInbound != 0L && now - lastInbound > RTT_STALE_AFTER_NS
-        if ((dropped && inflightPings.isEmpty() || silent) && _telemetry.value.rttMs != 0f) {
-            _telemetry.update { it.copy(rttMs = 0f) }
+        if ((dropped && inflightPings.isEmpty() || silent) && _streamStats.value.rttMs != 0f) {
+            _streamStats.update { it.copy(rttMs = 0f) }
         }
 
         val start = frameWindowStartNs.get()
         if (start != 0L && now - start > FPS_IDLE_AFTER_NS) {
             framesInWindow.set(0)
             frameWindowStartNs.set(now)
-            if (_telemetry.value.fps != 0) _telemetry.update { it.copy(fps = 0) }
+            if (_streamStats.value.fps != 0) _streamStats.update { it.copy(fps = 0) }
         }
     }
 
@@ -1160,6 +1195,7 @@ class KiriSessionService : Service() {
         frameWindowStartNs.set(0L)
         lastInboundAtNs.set(0)
         _windowSnapshot.value = null
+        _streamStats.value = StreamStats()
         _telemetry.value = SessionTelemetry(activeLayoutRev = startup.rev, hostAddress = telemetry.value.hostAddress)
     }
 

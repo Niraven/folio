@@ -18,6 +18,7 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Optional, Tuple
@@ -52,6 +53,8 @@ MAX_CONTROL_BUFFER_BYTES = 1_048_576
 UDP_BURST_SIZE = 12
 UDP_BURST_INTERVAL_SEC = 0.001  # 12 packets / ms
 CLIPBOARD_POLL_INTERVAL_SEC = 0.75
+MAX_CAPTURE_RESTART_ATTEMPTS = 3
+CAPTURE_RESTART_BACKOFF_SEC = 0.5
 
 
 def load_paired_phone_ip() -> str:
@@ -107,7 +110,10 @@ class FolioLinuxHost:
 
         self.injector = UInputInjector()
         self.windows = HyprWindowController()
-        self.pipeline = VideoCapturePipeline(on_access_unit=self._on_access_unit)
+        self.pipeline = VideoCapturePipeline(
+            on_access_unit=self._on_access_unit,
+            on_capture_stopped=self._on_capture_stopped,
+        )
 
         self._tcp_server: Optional[asyncio.AbstractServer] = None
         self._udp_protocol: Optional[_UdpMediaProtocol] = None
@@ -120,6 +126,8 @@ class FolioLinuxHost:
 
         self._current_layout_rev: int = 1
         self._client_revision: Optional[int] = None
+        self._last_resize_req: Optional[ResizeRequest] = None
+        self._capture_restart_attempts: int = 0
         self._generation: int = 0
         self._capture_active: bool = False
         self._needs_keyframe: bool = True
@@ -271,6 +279,8 @@ class FolioLinuxHost:
         self._capture_active = False
         self._needs_keyframe = True
         self._client_revision = None
+        self._last_resize_req = None
+        self._capture_restart_attempts = 0
         self._generation += 1
         self.injector.release_all()
 
@@ -306,9 +316,18 @@ class FolioLinuxHost:
             req = ResizeRequest.decode(frame.payload)
             if req is None or not (1 <= req.width_px <= 3840 and 1 <= req.height_px <= 3840):
                 return
-            if self._client_revision is not None and frame.layout_rev <= self._client_revision:
-                return
+            if self._client_revision is not None:
+                if frame.layout_rev < self._client_revision:
+                    return
+                if (
+                    frame.layout_rev == self._client_revision
+                    and self._capture_active
+                    and self.pipeline.running
+                ):
+                    return
             self._client_revision = frame.layout_rev
+            self._last_resize_req = req
+            self._capture_restart_attempts = 0
             await self._configure_capture(req, frame.layout_rev)
 
         elif frame.type == ControlType.INPUT_POINTER:
@@ -433,6 +452,41 @@ class FolioLinuxHost:
         if self._generation == gen:
             self._capture_active = True
 
+    async def _on_capture_stopped(
+        self,
+        generation: int,
+        layout_rev: int,
+        returncode: Optional[int],
+    ) -> None:
+        if not self._control_ready or generation != self._generation:
+            return
+        self._capture_active = False
+        req = self._last_resize_req
+        if req is None:
+            return
+        if self._capture_restart_attempts >= MAX_CAPTURE_RESTART_ATTEMPTS:
+            log.error(
+                "gpu-screen-recorder exited (rc=%s) rev=%d; max %d auto-restart attempts reached",
+                returncode,
+                layout_rev,
+                MAX_CAPTURE_RESTART_ATTEMPTS,
+            )
+            return
+        self._capture_restart_attempts += 1
+        attempt = self._capture_restart_attempts
+        log.warning(
+            "gpu-screen-recorder exited unexpectedly (rc=%s) rev=%d; restarting (%d/%d) in %.1fs",
+            returncode,
+            layout_rev,
+            attempt,
+            MAX_CAPTURE_RESTART_ATTEMPTS,
+            CAPTURE_RESTART_BACKOFF_SEC,
+        )
+        await asyncio.sleep(CAPTURE_RESTART_BACKOFF_SEC)
+        if not self._control_ready or generation != self._generation:
+            return
+        await self._configure_capture(req, layout_rev)
+
     async def _on_access_unit(self, unit: EncodedAccessUnit) -> None:
         if not self._control_ready or not self._udp_ready or self._udp_peer is None:
             return
@@ -485,6 +539,7 @@ class FolioLinuxHost:
                     len(packets),
                 )
                 self._needs_keyframe = False
+                self._capture_restart_attempts = 0
 
     async def _heartbeat_watchdog(self) -> None:
         try:
@@ -505,7 +560,7 @@ class FolioLinuxHost:
     def _start_clipboard_monitor(self) -> None:
         self._stop_clipboard_monitor()
         self._last_clipboard_from_phone = None
-        self._last_clipboard_seen = self._read_wayland_clipboard()
+        self._last_clipboard_seen = None
         self._clipboard_task = asyncio.create_task(self._clipboard_loop())
 
     def _stop_clipboard_monitor(self) -> None:
@@ -515,6 +570,9 @@ class FolioLinuxHost:
 
     async def _clipboard_loop(self) -> None:
         try:
+            initial = await asyncio.to_thread(self._read_wayland_clipboard)
+            if self._last_clipboard_seen is None:
+                self._last_clipboard_seen = initial
             while self._control_ready:
                 await asyncio.sleep(CLIPBOARD_POLL_INTERVAL_SEC)
                 if not self._control_ready:
@@ -563,7 +621,14 @@ class FolioLinuxHost:
         return ""
 
     @staticmethod
-    def _write_wayland_clipboard(text: str) -> None:
+    def _reap_process(proc: subprocess.Popen[bytes]) -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+
+    @classmethod
+    def _write_wayland_clipboard(cls, text: str) -> None:
         try:
             proc = subprocess.Popen(
                 ["wl-copy", "--type", "text/plain;charset=utf-8"],
@@ -574,6 +639,7 @@ class FolioLinuxHost:
             assert proc.stdin is not None
             proc.stdin.write(capped_utf8(text.encode("utf-8")))
             proc.stdin.close()
+            threading.Thread(target=cls._reap_process, args=(proc,), daemon=True).start()
         except OSError as exc:
             log.warning("wl-copy failed: %s", exc)
 

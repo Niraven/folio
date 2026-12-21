@@ -61,9 +61,13 @@ import androidx.compose.ui.unit.dp
 import dev.kiri.audio.MicRoute
 import dev.kiri.session.HostCapabilities
 import dev.kiri.session.SavedHost
+import dev.kiri.session.StreamStats
+import dev.kiri.video.VideoSize
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 enum class SurfaceInputMode { DIRECT, TRACKPAD }
 
@@ -76,8 +80,11 @@ fun SessionControls(
     hostName: String = "Mac",
     hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS,
     savedHosts: List<SavedHost> = emptyList(),
+    hostReachability: Map<String, Boolean> = emptyMap(),
     activeHostIp: String = "",
-    statusSummary: String,
+    visibleSize: VideoSize? = null,
+    streamStatsFlow: StateFlow<StreamStats>? = null,
+    onProbeHosts: () -> Unit = {},
     streamHealthy: Boolean,
     inputMode: SurfaceInputMode,
     mirror: Boolean,
@@ -142,22 +149,17 @@ fun SessionControls(
     }
     val opacity by animateFloatAsState(if (idleDimmed) 0.84f else 1f, tween(180), label = "DockOpacity")
 
-    val pulseTransition = rememberInfiniteTransition(label = "MicPulse")
-    val micPulse by pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 760),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "MicDotAlpha"
-    )
+    LaunchedEffect(expanded, savedHosts) {
+        if (expanded) onProbeHosts()
+    }
 
     BoxWithConstraints(modifier, contentAlignment = Alignment.BottomEnd) {
         val viewportWidth = constraints.maxWidth
         val height = constraints.maxHeight
         val viewportMaxHeight = maxHeight
-        val compact = maxWidth < 460.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compact = maxWidth < 460.dp * fontScale
+        val ultraCompact = maxWidth < 380.dp * fontScale
         var dock by remember { mutableStateOf(IntSize.Zero) }
         val spanX by rememberUpdatedState((viewportWidth - dock.width).coerceAtLeast(0).toFloat())
         val spanY by rememberUpdatedState((height - dock.height).coerceAtLeast(0).toFloat())
@@ -246,6 +248,15 @@ fun SessionControls(
                                 )
                             }
                         }
+                        val stats = streamStatsFlow?.collectAsState()?.value
+                        val statusSummary = buildList {
+                            visibleSize?.let { add("${it.width}×${it.height}") }
+                            if (stats != null) {
+                                if (stats.rttMs > 0f) add("${stats.rttMs.roundToInt()}ms")
+                                if (stats.fps > 0) add("${stats.fps}fps")
+                                if (stats.lostFrames > 0) add("${stats.lostFrames} lost")
+                            }
+                        }.joinToString(" · ")
                         if (statusSummary.isNotBlank()) {
                             Text(
                                 text = statusSummary,
@@ -395,8 +406,8 @@ fun SessionControls(
                             CheckRow("Mirror display", checked = mirror, action = onToggleMirror)
                         }
 
-                        // Switch Machine Section
-                        if (savedHosts.isNotEmpty()) {
+                        // Switch Machine Section (hidden for single-host users; scrollable for 10+ hosts)
+                        if (savedHosts.size > 1) {
                             Spacer(Modifier.height(6.dp))
                             Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
                             Spacer(Modifier.height(8.dp))
@@ -406,65 +417,73 @@ fun SessionControls(
                                 color = colors.inkFaint,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                             )
-                            for (saved in savedHosts) {
-                                val isCurrent = saved.ip == activeHostIp
-                                val interaction = remember { MutableInteractionSource() }
-                                val pressed by interaction.collectIsPressedAsState()
-                                val pressScale by animateFloatAsState(
-                                    if (pressed) 0.96f else 1f,
-                                    TACTILE_SPRING,
-                                    label = "HostSwitchPress"
-                                )
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 42.dp)
-                                        .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                                        .clip(KiriTheme.shapes.chip)
-                                        .background(
-                                            when {
-                                                pressed -> colors.elevated
-                                                isCurrent -> colors.cobalt.copy(alpha = 0.14f)
-                                                else -> Color.Transparent
-                                            }
-                                        )
-                                        .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                                            hapticTap()
-                                            expanded = false
-                                            interactionTick++
-                                            if (!isCurrent) onSwitchHost(saved)
-                                        }
-                                        .padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Box(
-                                        Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(if (isCurrent) colors.live else Color.Transparent)
-                                            .border(
-                                                1.dp,
-                                                if (isCurrent) colors.live else colors.inkFaint,
-                                                CircleShape
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 176.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
+                                for (saved in savedHosts) {
+                                    val isCurrent = saved.ip == activeHostIp
+                                    val isOnline = isCurrent || hostReachability[saved.ip] == true
+                                    val interaction = remember { MutableInteractionSource() }
+                                    val pressed by interaction.collectIsPressedAsState()
+                                    val pressScale by animateFloatAsState(
+                                        if (pressed) 0.96f else 1f,
+                                        TACTILE_SPRING,
+                                        label = "HostSwitchPress"
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 42.dp)
+                                            .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                            .clip(KiriTheme.shapes.chip)
+                                            .background(
+                                                when {
+                                                    pressed -> colors.elevated
+                                                    isCurrent -> colors.cobalt.copy(alpha = 0.14f)
+                                                    else -> Color.Transparent
+                                                }
                                             )
-                                    )
-                                    Text(
-                                        text = saved.name,
-                                        style = KiriTheme.type.body.copy(
-                                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
-                                        ),
-                                        color = if (isCurrent) colors.ink else colors.inkDim,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text(
-                                        text = saved.osLabel,
-                                        style = KiriTheme.type.numericTiny,
-                                        color = colors.inkFaint,
-                                        maxLines = 1
-                                    )
+                                            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                                                hapticTap()
+                                                expanded = false
+                                                interactionTick++
+                                                if (!isCurrent) onSwitchHost(saved)
+                                            }
+                                            .padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
+                                                .border(
+                                                    1.dp,
+                                                    if (isOnline) colors.live else colors.inkFaint,
+                                                    CircleShape
+                                                )
+                                        )
+                                        Text(
+                                            text = saved.name,
+                                            style = KiriTheme.type.body.copy(
+                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                            ),
+                                            color = if (isCurrent) colors.ink else colors.inkDim,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = saved.osLabel,
+                                            style = KiriTheme.type.numericTiny,
+                                            color = colors.inkFaint,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -580,7 +599,7 @@ fun SessionControls(
                     bgFill: Color = Color.Transparent,
                     borderColor: Color = Color.Transparent,
                     badgeColor: Color? = null,
-                    badgeAlpha: Float = 1f,
+                    badgePulse: Boolean = false,
                     action: () -> Unit,
                     icon: @Composable (Color) -> Unit
                 ) {
@@ -622,15 +641,23 @@ fun SessionControls(
                     ) {
                         icon(if (selectedNow) colors.ink else tint)
                         if (badgeColor != null) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 6.dp, end = 6.dp)
-                                    .size(7.dp)
-                                    .graphicsLayer { alpha = badgeAlpha }
-                                    .clip(CircleShape)
-                                    .background(badgeColor)
-                            )
+                            if (badgePulse) {
+                                PulsingBadgeDot(
+                                    color = badgeColor,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 6.dp, end = 6.dp)
+                                )
+                            } else {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 6.dp, end = 6.dp)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(badgeColor)
+                                )
+                            }
                         }
                     }
                 }
@@ -688,7 +715,7 @@ fun SessionControls(
                         bgFill = if (micTransmitting) colors.live.copy(alpha = 0.14f) else Color.Transparent,
                         borderColor = if (micTransmitting) colors.live.copy(alpha = 0.45f) else Color.Transparent,
                         badgeColor = micDotColor,
-                        badgeAlpha = if (micTransmitting) micPulse else 1f,
+                        badgePulse = micTransmitting,
                         action = onMic
                     ) { tint ->
                         MicIcon(tint)
@@ -719,6 +746,7 @@ fun SessionControls(
                     Row(
                         modifier = Modifier
                             .height(40.dp)
+                            .then(if (ultraCompact) Modifier.width(42.dp) else Modifier)
                             .graphicsLayer { scaleX = primaryScale; scaleY = primaryScale }
                             .clip(KiriTheme.shapes.capsule)
                             .background(
@@ -734,18 +762,20 @@ fun SessionControls(
                                 if (showSkydive) onSkydive() else onVoiceVoxtype()
                             }
                             .semantics { contentDescription = primaryDesc }
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = if (ultraCompact) 0.dp else 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = if (ultraCompact) Arrangement.Center else Arrangement.spacedBy(6.dp)
                     ) {
                         WaveformIcon(colors.ink)
-                        Text(
-                            text = primaryLabel,
-                            style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
-                            color = colors.ink,
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        if (!ultraCompact) {
+                            Text(
+                                text = primaryLabel,
+                                style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
 
@@ -786,6 +816,31 @@ fun SessionControls(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Leaf pulsing badge (only composed when mic is live; draw-phase alpha only)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun PulsingBadgeDot(color: Color, modifier: Modifier = Modifier) {
+    val pulseTransition = rememberInfiniteTransition(label = "MicPulse")
+    val pulse = pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 760),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "MicDotAlpha"
+    )
+    Box(
+        modifier
+            .size(7.dp)
+            .graphicsLayer { alpha = pulse.value }
+            .clip(CircleShape)
+            .background(color)
+    )
 }
 
 // ---------------------------------------------------------------------------

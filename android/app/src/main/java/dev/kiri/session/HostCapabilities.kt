@@ -43,6 +43,16 @@ data class HostCapabilities(
             caps = DEFAULT_MACOS_CAPS
         )
 
+        /** Seed initial capabilities from a [SavedHost.osHint] before `PAIR_ACK` arrives. */
+        fun fromOsHint(osHint: String, name: String = ""): HostCapabilities {
+            val isLinux = osHint.trim().equals("linux", ignoreCase = true)
+            return HostCapabilities(
+                os = if (isLinux) "linux" else "macos",
+                name = name.trim(),
+                caps = if (isLinux) DEFAULT_LINUX_CAPS else DEFAULT_MACOS_CAPS
+            )
+        }
+
         /**
          * Decode UTF-8 JSON `{"os":..., "name":..., "caps":[...]}` from a `PAIR_ACK` frame.
          * Falls back to [DEFAULT_MACOS] on empty or malformed payloads.

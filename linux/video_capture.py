@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import signal
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, List, Optional
@@ -191,8 +193,11 @@ class VideoCapturePipeline:
     def __init__(
         self,
         on_access_unit: Callable[[EncodedAccessUnit], Awaitable[None]],
+        on_capture_stopped: Optional[Callable[[int, int, Optional[int]], Awaitable[None]]] = None,
     ) -> None:
         self._on_access_unit = on_access_unit
+        self._on_capture_stopped = on_capture_stopped
+        self._lifecycle_lock = asyncio.Lock()
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task[None]] = None
         self._stderr_task: Optional[asyncio.Task[None]] = None
@@ -221,55 +226,76 @@ class VideoCapturePipeline:
         generation: int,
         bitrate_kbps: int = 12000,
     ) -> None:
-        await self.stop()
-        self._monitor = monitor
-        self._width = max(2, (width // 2) * 2)
-        self._height = max(2, (height // 2) * 2)
-        self._fps = max(30, min(60, fps))
-        self._layout_rev = layout_rev
-        self._generation = generation
-        self._bitrate_kbps = bitrate_kbps
-        self._frame_seq = 0
-        self._parser = HevcAnnexBParser()
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+            self._monitor = monitor
+            self._width = max(2, (width // 2) * 2)
+            self._height = max(2, (height // 2) * 2)
+            self._fps = max(30, min(60, fps))
+            self._layout_rev = layout_rev
+            self._generation = generation
+            self._bitrate_kbps = bitrate_kbps
+            self._parser = HevcAnnexBParser()
 
-        cmd = [
-            "gpu-screen-recorder",
-            "-w", self._monitor,
-            "-s", f"{self._width}x{self._height}",
-            "-f", str(self._fps),
-            "-k", "hevc",
-            "-c", "hevc",
-            "-bm", "cbr",
-            "-q", str(self._bitrate_kbps),
-            "-keyint", "2",
-            "-fm", "cfr",
-            "-tune", "performance",
-            "-cursor", "yes",
-        ]
-        log.info(
-            "Starting capture rev=%d gen=%d cmd=%s",
-            layout_rev, generation, " ".join(cmd),
-        )
-        self._proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._running = True
-        self._reader_task = asyncio.create_task(self._read_loop(self._proc, generation, layout_rev))
-        self._stderr_task = asyncio.create_task(self._stderr_loop(self._proc))
+            cmd = [
+                "gpu-screen-recorder",
+                "-w", self._monitor,
+                "-s", f"{self._width}x{self._height}",
+                "-f", str(self._fps),
+                "-k", "hevc",
+                "-c", "hevc",
+                "-bm", "cbr",
+                "-q", str(self._bitrate_kbps),
+                "-keyint", "2",
+                "-fm", "cfr",
+                "-tune", "performance",
+                "-cursor", "yes",
+            ]
+            log.info(
+                "Starting capture rev=%d gen=%d cmd=%s",
+                layout_rev, generation, " ".join(cmd),
+            )
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            self._running = True
+            self._reader_task = asyncio.create_task(self._read_loop(self._proc, generation, layout_rev))
+            self._stderr_task = asyncio.create_task(self._stderr_loop(self._proc))
 
     async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._running = False
         proc = self._proc
         self._proc = None
         if proc is not None and proc.returncode is None:
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
                 await asyncio.wait_for(proc.wait(), timeout=1.5)
             except (ProcessLookupError, asyncio.TimeoutError):
                 try:
-                    proc.kill()
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
                     await asyncio.wait_for(proc.wait(), timeout=1.0)
                 except (ProcessLookupError, asyncio.TimeoutError):
                     pass
@@ -308,6 +334,7 @@ class VideoCapturePipeline:
         layout_rev: int,
     ) -> None:
         assert proc.stdout is not None
+        cancelled = False
         try:
             while self._running and self._generation == generation:
                 chunk = await proc.stdout.read(65536)
@@ -329,12 +356,30 @@ class VideoCapturePipeline:
                     )
                     await self._on_access_unit(unit)
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as exc:
             log.error("Capture read loop error: %s", exc)
         finally:
+            if proc.returncode is None:
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            unexpected = (
+                not cancelled
+                and self._running
+                and self._generation == generation
+                and self._proc is proc
+            )
             if self._generation == generation:
                 self._running = False
+            if self._proc is proc:
+                self._proc = None
+            if unexpected and self._on_capture_stopped is not None:
+                asyncio.create_task(
+                    self._on_capture_stopped(generation, layout_rev, proc.returncode)
+                )
 
     @staticmethod
     async def _stderr_loop(proc: asyncio.subprocess.Process) -> None:

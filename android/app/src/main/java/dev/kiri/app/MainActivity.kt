@@ -74,6 +74,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -94,13 +95,16 @@ import dev.kiri.audio.MicRoute
 import dev.kiri.posture.PostureEngine
 import dev.kiri.posture.PostureGeometry
 import dev.kiri.protocol.*
+import dev.kiri.session.HostCapabilities
 import dev.kiri.session.HostRegistry
 import dev.kiri.session.KiriSessionService
 import dev.kiri.session.ReconnectWindow
 import dev.kiri.session.SavedHost
 import dev.kiri.session.SessionTelemetry
+import dev.kiri.session.StreamStats
 import dev.kiri.session.pairingRetryHost
 import dev.kiri.session.phoneTailscaleHint
+import dev.kiri.session.probeHostReachable
 import dev.kiri.session.tailscaleIpv4
 import dev.kiri.ui.*
 import dev.kiri.video.Panes
@@ -109,7 +113,11 @@ import dev.kiri.video.panes
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -140,6 +148,9 @@ class MainActivity : ComponentActivity() {
     private val pairingPrefs by lazy { getSharedPreferences("pairing", MODE_PRIVATE) }
     private val hostRegistry by lazy { HostRegistry(pairingPrefs) }
     private var savedHosts by mutableStateOf<List<SavedHost>>(emptyList())
+    private var hostReachability by mutableStateOf<Map<String, Boolean>>(emptyMap())
+    private var probeJob: Job? = null
+    private var switchProbeJob: Job? = null
     private var hostDraft by mutableStateOf("")
     private var phoneHint by mutableStateOf<String?>(null)
     private var scanMessage by mutableStateOf<String?>(null)
@@ -277,6 +288,28 @@ class MainActivity : ComponentActivity() {
 
     private fun nowMs(): Long = SystemClock.elapsedRealtime()
 
+    private fun probeSavedHosts() {
+        val hosts = savedHosts
+        if (hosts.isEmpty()) return
+        val liveConnected = telemetry.connected
+        val liveIp = activeHost
+        probeJob?.cancel()
+        probeJob = lifecycleScope.launch {
+            val results = coroutineScope {
+                hosts.map { saved ->
+                    async {
+                        if (liveConnected && saved.ip == liveIp) {
+                            saved.ip to true
+                        } else {
+                            saved.ip to probeHostReachable(saved.ip, timeoutMs = 400)
+                        }
+                    }
+                }.awaitAll()
+            }
+            hostReachability = results.toMap()
+        }
+    }
+
     /**
      * Send one explicit connect attempt and arm a fresh
      * bounded retry budget behind it. The attempt itself is immediate; only retries wait.
@@ -287,24 +320,50 @@ class MainActivity : ComponentActivity() {
         stopRetryLoop()
         retryGeneration++
         wasConnected = false
+        inbound = null
+        lastSyncedClipboard = null
         activeHost = host
         hostRegistry.selectHost(host)
-        if (hostRegistry.findByIp(host) == null) {
-            savedHosts = hostRegistry.upsertHost(SavedHost(name = "", ip = host, osHint = "macos"))
-        }
+        val initialCaps = savedHosts.firstOrNull { it.ip == host }
+            ?.let { HostCapabilities.fromOsHint(it.osHint, it.name) }
+            ?: HostCapabilities.DEFAULT_MACOS
         reconnectWindow.open(nowMs())
         reconnecting = false
-        svc.connect(host)
+        svc.connect(host, initialCaps)
     }
 
     /** Switch to a saved host in 1 tap (from ConnectPanel or mid-session Controls dropdown). */
     private fun switchToHost(host: SavedHost) {
         if (tailscaleIpv4(host.ip) == null) return
+        val svc = session ?: return
+        if (telemetry.connected && host.ip != activeHost) {
+            switchProbeJob?.cancel()
+            switchProbeJob = lifecycleScope.launch {
+                val reachable = probeHostReachable(host.ip, timeoutMs = 450)
+                hostReachability = hostReachability + (host.ip to reachable)
+                if (!reachable) {
+                    showClipboardToast("${host.name.ifBlank { host.ip }} is offline or unreachable")
+                    return@launch
+                }
+                hostDraft = host.ip
+                scanMessage = null
+                hostRegistry.selectHost(host.ip)
+                startSession(svc, host.ip)
+            }
+            return
+        }
         hostDraft = host.ip
         scanMessage = null
         hostRegistry.selectHost(host.ip)
-        val svc = session ?: return
         startSession(svc, host.ip)
+    }
+
+    private fun removeSavedHost(host: SavedHost) {
+        savedHosts = hostRegistry.removeHost(host.ip)
+        hostReachability = hostReachability - host.ip
+        if (hostDraft == host.ip) {
+            hostDraft = hostRegistry.activeHostIp("")
+        }
     }
 
     /**
@@ -320,17 +379,21 @@ class MainActivity : ComponentActivity() {
         if (recognizer != null && !svc.dictationReady(telemetry)) cancelDictation()
         telemetry = state
         if (state.connected) {
-            if (state.hostAddress.isNotBlank() && state.hostCaps.name.isNotBlank()) {
+            if (state.hostAddress.isNotBlank()) {
                 val existing = savedHosts.firstOrNull { it.ip == state.hostAddress }
-                if (existing == null || existing.name != state.hostCaps.name || !existing.osHint.equals(state.hostCaps.os, ignoreCase = true)) {
+                val reportedName = state.hostCaps.name
+                val needsInsert = existing == null
+                val needsUpdate = existing != null && reportedName.isNotBlank() &&
+                    (existing.name != reportedName || !existing.osHint.equals(state.hostCaps.os, ignoreCase = true))
+                if (needsInsert || needsUpdate) {
                     savedHosts = hostRegistry.upsertHost(
-                        SavedHost(name = state.hostCaps.name, ip = state.hostAddress, osHint = state.hostCaps.os)
+                        SavedHost(name = reportedName, ip = state.hostAddress, osHint = state.hostCaps.os)
                     )
                 }
             }
             stopRetryLoop()
             // A TCP accept without a pong must not reset the backoff ladder.
-            if (state.rttMs > 0f) {
+            if (state.pongReceived || state.rttMs > 0f) {
                 reconnectWindow.close()
                 wasConnected = true
             }
@@ -421,7 +484,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun disconnectSession() {
         userDisconnected = true
+        switchProbeJob?.cancel()
         stopAutoReconnect()
+        inbound = null
+        lastSyncedClipboard = null
         micMessage = null
         val svc = session ?: return
         svc.stopMicCapture() // mute first: no captured audio outlives the session
@@ -547,8 +613,9 @@ class MainActivity : ComponentActivity() {
                     if (!isDestroyed && text != lastSyncedClipboard) {
                         lastSyncedClipboard = text
                         val cm = getSystemService(ClipboardManager::class.java)
-                        cm?.setPrimaryClip(ClipData.newPlainText("Mac clipboard", text))
-                        showClipboardToast("Copied from Mac")
+                        cm?.setPrimaryClip(ClipData.newPlainText("Host clipboard", text))
+                        val label = telemetry.hostCaps.name.ifBlank { if (telemetry.hostCaps.isLinux) "Linux" else "Mac" }
+                        showClipboardToast("Copied from $label")
                     }
                 }
             }
@@ -608,21 +675,27 @@ class MainActivity : ComponentActivity() {
                 FolioRootScreen(
                     geometry = geometry,
                     telemetry = telemetry,
+                    streamStatsFlow = session?.streamStats,
                     savedHosts = savedHosts,
+                    hostReachability = hostReachability,
                     activeHostIp = activeHost ?: hostDraft,
                     inbound = inbound,
+                    onProbeHosts = ::probeSavedHosts,
                     pairingPanel = {
                         ConnectPanel(
                             state = telemetry,
                             host = hostDraft,
                             savedHosts = savedHosts,
+                            hostReachability = hostReachability,
                             phoneHint = phoneHint,
                             reconnecting = reconnecting,
                             attempted = activeHost != null,
                             canConnect = session != null,
                             scanning = scanning,
                             scanMessage = scanMessage,
+                            onProbeHosts = ::probeSavedHosts,
                             onSelectHost = ::switchToHost,
+                            onRemoveHost = ::removeSavedHost,
                             onEdit = ::editHost,
                             onForget = ::forgetHost,
                             onScan = ::scanHost,
@@ -738,9 +811,12 @@ class MainActivity : ComponentActivity() {
 private fun FolioRootScreen(
     geometry: PostureGeometry?,
     telemetry: SessionTelemetry,
+    streamStatsFlow: StateFlow<StreamStats>?,
     savedHosts: List<SavedHost>,
+    hostReachability: Map<String, Boolean>,
     activeHostIp: String,
     inbound: ControlFrame?,
+    onProbeHosts: () -> Unit,
     pairingPanel: @Composable () -> Unit,
     micMessage: String?,
     onDismissMicMessage: () -> Unit,
@@ -814,17 +890,11 @@ private fun FolioRootScreen(
     }
     val pause = { onControl(ControlFrame(ControlType.AGENT_PAUSE, layoutRev = rev)) }
     val stop = { onControl(ControlFrame(ControlType.AGENT_STOP, layoutRev = rev)) }
-    val switcher = rememberWindowSwitcherController(onControl) { rev }
+    val switcher = rememberWindowSwitcherController(onControl, key = telemetry.connectionId) { rev }
     val resolvedHostName = telemetry.hostCaps.name.ifBlank {
         savedHosts.firstOrNull { it.ip == activeHostIp }?.name
             ?: if (telemetry.hostCaps.isLinux) "Linux" else "Mac"
     }
-    val statusSummary = buildList {
-        telemetry.visibleSize?.let { add("${it.width}×${it.height}") }
-        if (telemetry.rttMs > 0f) add("${telemetry.rttMs.roundToInt()}ms")
-        if (telemetry.fps > 0) add("${telemetry.fps}fps")
-        if (telemetry.lostFrames > 0) add("${telemetry.lostFrames} lost")
-    }.joinToString(" · ")
     var axBannerDismissed by remember(telemetry.connected, telemetry.macAccessibilityMissing) { mutableStateOf(false) }
 
     LaunchedEffect(inbound) { inbound?.let(switcher::onControlFrame) }
@@ -863,96 +933,165 @@ private fun FolioRootScreen(
                     pairingPanel()
                 }
                 if (telemetry.connected) {
-                    // Top-center ambient Listening ● / Arming… glass pill
                     val showListeningPill = telemetry.micTransmitting || telemetry.skydiveArming
-                    AnimatedVisibility(
-                        visible = showListeningPill,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 14.dp),
-                        enter = fadeIn(tween(130)) +
-                            scaleIn(spring(dampingRatio = 0.72f, stiffness = 420f), initialScale = 0.88f) +
-                            slideInVertically(spring(dampingRatio = 0.72f, stiffness = 420f)) { -it / 2 },
-                        exit = fadeOut(tween(110)) +
-                            scaleOut(tween(120), targetScale = 0.90f) +
-                            slideOutVertically(tween(120)) { -it / 2 }
+                    val showAxBanner = telemetry.macAccessibilityMissing && !axBannerDismissed
+                    // Coordinated top overlay stack so ZoomResetChip sits cleanly below any active banner on Cover screens.
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ListeningAmbientPill(
-                            micRoute = telemetry.micRoute,
-                            skydiveArming = telemetry.skydiveArming
-                        )
-                    }
-                    AnimatedVisibility(
-                        visible = zoom.isZoomed,
-                        modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
-                        enter = fadeIn(tween(120, easing = KiriTheme.motion.enter)) + scaleIn(tween(140, easing = KiriTheme.motion.enter), initialScale = 0.94f),
-                        exit = fadeOut(tween(90, easing = KiriTheme.motion.exit)) + scaleOut(tween(110, easing = KiriTheme.motion.exit), targetScale = 0.96f)
-                    ) {
-                        ZoomResetChip(
-                            scale = zoom.scale,
-                            onReset = { zoom = ViewportTransform.Identity }
-                        )
+                        AnimatedVisibility(
+                            visible = showListeningPill,
+                            enter = fadeIn(tween(130)) +
+                                scaleIn(spring(dampingRatio = 0.72f, stiffness = 420f), initialScale = 0.88f) +
+                                slideInVertically(spring(dampingRatio = 0.72f, stiffness = 420f)) { -it / 2 },
+                            exit = fadeOut(tween(110)) +
+                                scaleOut(tween(120), targetScale = 0.90f) +
+                                slideOutVertically(tween(120)) { -it / 2 }
+                        ) {
+                            ListeningAmbientPill(
+                                micRoute = telemetry.micRoute,
+                                skydiveArming = telemetry.skydiveArming
+                            )
+                        }
+                        if (showAxBanner || micMessage != null) {
+                            Column(
+                                modifier = Modifier.widthIn(max = 420.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (showAxBanner) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = colors.surface.copy(alpha = 0.96f)
+                                    ) {
+                                        Row(
+                                            Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                "Mac Accessibility needed for mouse, keyboard & Skydive — remove & re-add Folio in Mac System Settings → Accessibility.",
+                                                modifier = Modifier.weight(1f),
+                                                style = KiriTheme.type.body,
+                                                color = colors.inkDim
+                                            )
+                                            TextButton(onClick = { axBannerDismissed = true }) {
+                                                Text("Dismiss", color = colors.cobalt)
+                                            }
+                                        }
+                                    }
+                                }
+                                if (micMessage != null) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = colors.surface.copy(alpha = 0.96f)
+                                    ) {
+                                        Row(
+                                            Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(micMessage, modifier = Modifier.weight(1f), style = KiriTheme.type.body, color = colors.ink)
+                                            TextButton(onClick = onDismissMicMessage) {
+                                                Text("Dismiss", color = colors.cobalt)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AnimatedVisibility(
+                            visible = zoom.isZoomed,
+                            modifier = Modifier.align(Alignment.End),
+                            enter = fadeIn(tween(120, easing = KiriTheme.motion.enter)) + scaleIn(tween(140, easing = KiriTheme.motion.enter), initialScale = 0.94f),
+                            exit = fadeOut(tween(90, easing = KiriTheme.motion.exit)) + scaleOut(tween(110, easing = KiriTheme.motion.exit), targetScale = 0.96f)
+                        ) {
+                            ZoomResetChip(
+                                scale = zoom.scale,
+                                onReset = { zoom = ViewportTransform.Identity }
+                            )
+                        }
                     }
                     AnimatedVisibility(
                         visible = showWaiting && !ready,
                         enter = fadeIn(tween(160, easing = KiriTheme.motion.enter)),
                         exit = fadeOut(tween(160, easing = KiriTheme.motion.exit))
                     ) {
-                        WaitingPanel(telemetry, onRetry)
+                        WaitingPanel(
+                            state = telemetry,
+                            hostLabel = resolvedHostName,
+                            streamStatsFlow = streamStatsFlow,
+                            onRetry = onRetry
+                        )
                     }
-                    SessionControls(
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-                        hostName = resolvedHostName,
-                        hostCaps = telemetry.hostCaps,
-                        savedHosts = savedHosts,
-                        activeHostIp = activeHostIp,
-                        statusSummary = statusSummary,
-                        streamHealthy = ready,
-                        inputMode = inputMode,
-                        mirror = mirror,
-                        isZoomed = zoom.isZoomed,
-                        canFill = canFill,
-                        agentState = telemetry.agentState,
-                        micTransmitting = telemetry.micTransmitting,
-                        micRoute = telemetry.micRoute,
-                        skydiveArming = telemetry.skydiveArming,
-                        audioPlaying = telemetry.audioPlaying,
-                        onAudio = onAudio,
-                        onToggleMirror = { mirror = !mirror },
-                        onToggleFill = {
-                            zoom = if (zoom.isZoomed) {
-                                ViewportTransform.Identity
-                            } else {
-                                ViewportTransform(scale = fillScale).clamp(
-                                    viewportSize.width.toFloat(),
-                                    viewportSize.height.toFloat(),
-                                    fitSize.width.toFloat(),
-                                    fitSize.height.toFloat()
-                                )
-                            }
-                        },
-                        onDisconnect = onCancel,
-                        onToggleInputMode = {
-                            inputMode = if (inputMode == SurfaceInputMode.DIRECT) {
-                                SurfaceInputMode.TRACKPAD
-                            } else {
-                                SurfaceInputMode.DIRECT
-                            }
-                        },
-                        onMic = onMic,
-                        onSkydive = onSkydive,
-                        onVoiceVoxtype = onVoiceVoxtype,
-                        onSwitchHost = onSwitchHost,
-                        onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
-                        onWindows = { windowsOpen = true },
-                        onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
-                        onReconnect = onReconnect,
-                        onPause = pause,
-                        onStop = stop,
-                        onSpotlight = onSpotlight,
-                        onAppSwitch = onAppSwitch,
-                        onEsc = onEsc,
-                        onPasteToMac = onPasteToMac,
-                        onCopyFromMac = onCopyFromMac
-                    )
+                    if (!keyboardOpen) {
+                        SessionControls(
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                            hostName = resolvedHostName,
+                            hostCaps = telemetry.hostCaps,
+                            savedHosts = savedHosts,
+                            hostReachability = hostReachability,
+                            activeHostIp = activeHostIp,
+                            visibleSize = telemetry.visibleSize,
+                            streamStatsFlow = streamStatsFlow,
+                            onProbeHosts = onProbeHosts,
+                            streamHealthy = ready,
+                            inputMode = inputMode,
+                            mirror = mirror,
+                            isZoomed = zoom.isZoomed,
+                            canFill = canFill,
+                            agentState = telemetry.agentState,
+                            micTransmitting = telemetry.micTransmitting,
+                            micRoute = telemetry.micRoute,
+                            skydiveArming = telemetry.skydiveArming,
+                            audioPlaying = telemetry.audioPlaying,
+                            onAudio = onAudio,
+                            onToggleMirror = { mirror = !mirror },
+                            onToggleFill = {
+                                zoom = if (zoom.isZoomed) {
+                                    ViewportTransform.Identity
+                                } else {
+                                    ViewportTransform(scale = fillScale).clamp(
+                                        viewportSize.width.toFloat(),
+                                        viewportSize.height.toFloat(),
+                                        fitSize.width.toFloat(),
+                                        fitSize.height.toFloat()
+                                    )
+                                }
+                            },
+                            onDisconnect = onCancel,
+                            onToggleInputMode = {
+                                inputMode = if (inputMode == SurfaceInputMode.DIRECT) {
+                                    SurfaceInputMode.TRACKPAD
+                                } else {
+                                    SurfaceInputMode.DIRECT
+                                }
+                            },
+                            onMic = onMic,
+                            onSkydive = onSkydive,
+                            onVoiceVoxtype = onVoiceVoxtype,
+                            onSwitchHost = onSwitchHost,
+                            onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
+                            onWindows = { windowsOpen = true },
+                            onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
+                            onReconnect = onReconnect,
+                            onPause = pause,
+                            onStop = stop,
+                            onSpotlight = onSpotlight,
+                            onAppSwitch = onAppSwitch,
+                            onEsc = onEsc,
+                            onPasteToMac = onPasteToMac,
+                            onCopyFromMac = onCopyFromMac
+                        )
+                    }
                     if (keyboardOpen) {
                         DisposableEffect(Unit) { onDispose { onCancelDictation() } }
                         RemoteKeyboard(
@@ -964,65 +1103,6 @@ private fun FolioRootScreen(
                             onKey = { onControl(DeckWire.keyFrame(it, rev, 0)) },
                             onClose = { onCancelDictation(); keyboardOpen = false }
                         )
-                    }
-                    val showAxBanner = telemetry.macAccessibilityMissing && !axBannerDismissed
-                    if (micMessage != null || showAxBanner) {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    top = if (showListeningPill) 60.dp else 16.dp,
-                                    bottom = 16.dp
-                                )
-                                .widthIn(max = 420.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (showAxBanner) {
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = colors.surface.copy(alpha = 0.96f)
-                                ) {
-                                    Row(
-                                        Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            "Mac Accessibility needed for mouse, keyboard & Skydive — remove & re-add Folio in Mac System Settings → Accessibility.",
-                                            modifier = Modifier.weight(1f),
-                                            style = KiriTheme.type.body,
-                                            color = colors.inkDim
-                                        )
-                                        TextButton(onClick = { axBannerDismissed = true }) {
-                                            Text("Dismiss", color = colors.cobalt)
-                                        }
-                                    }
-                                }
-                            }
-                            if (micMessage != null) {
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp)),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = colors.surface.copy(alpha = 0.96f)
-                                ) {
-                                    Row(
-                                        Modifier.padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(micMessage, modifier = Modifier.weight(1f), style = KiriTheme.type.body, color = colors.ink)
-                                        TextButton(onClick = onDismissMicMessage) {
-                                            Text("Dismiss", color = colors.cobalt)
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1057,7 +1137,12 @@ private fun FolioRootScreen(
     }
 
     if (telemetry.connected) {
-        WindowSwitcherSheet(visible = windowsOpen, controller = switcher, onDismiss = { windowsOpen = false })
+        WindowSwitcherSheet(
+            visible = windowsOpen,
+            controller = switcher,
+            onDismiss = { windowsOpen = false },
+            hostLabel = resolvedHostName
+        )
     }
 }
 
@@ -1112,9 +1197,13 @@ private fun MacSurface(
         )
     }
     val latestTouchController by rememberUpdatedState(touchController)
+    val latestInputMode by rememberUpdatedState(inputMode)
     SideEffect { touchController.mode = inputMode }
 
     var touchCue by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(inputMode) {
+        if (inputMode == SurfaceInputMode.TRACKPAD) touchCue = null
+    }
     val cueColor = KiriTheme.colors.cobalt
     // Clip zoomed video to the viewport, while keeping touch input active across the full viewport
     // (including letterbox margins in Trackpad mode).
@@ -1152,17 +1241,19 @@ private fun MacSurface(
         AndroidView(modifier = Modifier.matchParentSize(), factory = { ctx ->
             android.view.View(ctx).apply {
                 setOnTouchListener { view, event ->
-                    touchCue = when (event.actionMasked) {
-                        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> null
-                        else -> Offset(event.x.coerceIn(0f, view.width.toFloat()), event.y.coerceIn(0f, view.height.toFloat()))
+                    if (latestInputMode == SurfaceInputMode.DIRECT) {
+                        touchCue = when (event.actionMasked) {
+                            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> null
+                            else -> Offset(event.x.coerceIn(0f, view.width.toFloat()), event.y.coerceIn(0f, view.height.toFloat()))
+                        }
                     }
                     latestTouchController.onMotionEvent(event, view.width, view.height)
                     true
                 }
             }
         })
-        Canvas(Modifier.matchParentSize()) {
-            if (inputMode == SurfaceInputMode.DIRECT) {
+        if (inputMode == SurfaceInputMode.DIRECT) {
+            Canvas(Modifier.matchParentSize()) {
                 touchCue?.let { drawCircle(cueColor, radius = 7.dp.toPx(), center = it, alpha = 0.4f) }
             }
         }
@@ -1188,7 +1279,7 @@ private fun ListeningAmbientPill(
         else -> "Mic route lost"
     }
     val pulseTransition = rememberInfiniteTransition(label = "AmbientListeningPulse")
-    val pulse by pulseTransition.animateFloat(
+    val pulse = pulseTransition.animateFloat(
         initialValue = 0.45f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -1210,8 +1301,9 @@ private fun ListeningAmbientPill(
             Modifier
                 .size(8.dp)
                 .graphicsLayer {
-                    alpha = pulse
-                    val s = 0.85f + 0.25f * pulse
+                    val p = pulse.value
+                    alpha = p
+                    val s = 0.85f + 0.25f * p
                     scaleX = s
                     scaleY = s
                 }
@@ -1243,7 +1335,7 @@ private fun ZoomResetChip(
             .background(colors.surface.copy(alpha = 0.90f))
             .border(1.dp, colors.hairline, KiriTheme.shapes.capsule)
             .clickable(role = Role.Button, onClick = onReset)
-            .semantics { contentDescription = "Reset zoom to fit Mac screen" }
+            .semantics { contentDescription = "Reset zoom to fit screen" }
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -1256,13 +1348,16 @@ private fun ConnectPanel(
     state: SessionTelemetry,
     host: String,
     savedHosts: List<SavedHost>,
+    hostReachability: Map<String, Boolean>,
     phoneHint: String?,
     reconnecting: Boolean,
     attempted: Boolean,
     canConnect: Boolean,
     scanning: Boolean,
     scanMessage: String?,
+    onProbeHosts: () -> Unit,
     onSelectHost: (SavedHost) -> Unit,
+    onRemoveHost: (SavedHost) -> Unit,
     onEdit: (String) -> Unit,
     onForget: () -> Unit,
     onScan: () -> Unit,
@@ -1279,6 +1374,9 @@ private fun ConnectPanel(
         reconnecting || attempted -> colors.arm
         else -> colors.inkFaint
     }
+    LaunchedEffect(savedHosts) {
+        onProbeHosts()
+    }
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = colors.surface.copy(alpha = 0.96f),
@@ -1294,38 +1392,41 @@ private fun ConnectPanel(
                 Text("FOLIO", style = KiriTheme.type.label, color = colors.inkDim)
             }
             if (savedHosts.isNotEmpty()) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .heightIn(max = 180.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     for (saved in savedHosts) {
                         val isSelected = saved.ip == host
+                        val isOnline = hostReachability[saved.ip] == true
+                        val canRemove = savedHosts.size > 1 || !isSelected
                         val interaction = remember { MutableInteractionSource() }
                         val pressed by interaction.collectIsPressedAsState()
                         val pressScale by animateFloatAsState(
-                            if (pressed) 0.93f else 1f,
+                            if (pressed) 0.96f else 1f,
                             spring(dampingRatio = 0.62f, stiffness = 520f),
                             label = "HostChipPress"
                         )
                         Row(
                             modifier = Modifier
-                                .height(38.dp)
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
                                 .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                                .clip(KiriTheme.shapes.capsule)
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(
                                     when {
                                         pressed -> colors.elevated
-                                        isSelected -> colors.cobalt.copy(alpha = 0.24f)
+                                        isSelected -> colors.cobalt.copy(alpha = 0.20f)
                                         else -> colors.elevated.copy(alpha = 0.72f)
                                     }
                                 )
                                 .border(
                                     1.dp,
-                                    if (isSelected) colors.cobalt.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
-                                    KiriTheme.shapes.capsule
+                                    if (isSelected) colors.cobalt.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f),
+                                    RoundedCornerShape(12.dp)
                                 )
                                 .clickable(
                                     interactionSource = interaction,
@@ -1338,25 +1439,56 @@ private fun ConnectPanel(
                                     focus.clearFocus()
                                     onSelectHost(saved)
                                 }
-                                .padding(horizontal = 13.dp),
+                                .padding(start = 12.dp, end = if (canRemove) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Box(
                                 Modifier
-                                    .size(6.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(if (isSelected) colors.cobalt else colors.inkFaint)
+                                    .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
+                                    .border(1.dp, if (isOnline) colors.live else colors.inkFaint, CircleShape)
                             )
                             Text(
-                                text = "${saved.name} · ${saved.osLabel}",
+                                text = saved.name,
                                 style = KiriTheme.type.body.copy(
                                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
                                 ),
                                 color = colors.ink,
                                 maxLines = 1,
-                                softWrap = false
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            Box(
+                                Modifier
+                                    .clip(KiriTheme.shapes.capsule)
+                                    .background(colors.surface.copy(alpha = 0.7f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.10f), KiriTheme.shapes.capsule)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = saved.osLabel,
+                                    style = KiriTheme.type.numericTiny,
+                                    color = colors.inkDim,
+                                    maxLines = 1
+                                )
+                            }
+                            if (canRemove) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .clickable(role = Role.Button) {
+                                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                            onRemoveHost(saved)
+                                        }
+                                        .semantics { contentDescription = "Remove ${saved.name}" },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("×", style = KiriTheme.type.body, color = colors.inkFaint)
+                                }
+                            }
                         }
                     }
                 }
@@ -1428,8 +1560,16 @@ private fun ConnectPanel(
 }
 
 @Composable
-private fun WaitingPanel(state: SessionTelemetry, onRetry: () -> Unit) {
+private fun WaitingPanel(
+    state: SessionTelemetry,
+    hostLabel: String,
+    streamStatsFlow: StateFlow<StreamStats>?,
+    onRetry: () -> Unit
+) {
     val colors = KiriTheme.colors
+    val stats = streamStatsFlow?.collectAsState()?.value
+    val packets = stats?.videoPackets ?: state.videoPackets
+    val assembled = stats?.assembledFrames ?: state.assembledFrames
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = colors.surface.copy(alpha = 0.96f),
@@ -1448,7 +1588,7 @@ private fun WaitingPanel(state: SessionTelemetry, onRetry: () -> Unit) {
                     )
                 }
                 Text(
-                    text = if (state.renderedFrames == 0L) "Starting Mac video…" else "Video paused",
+                    text = if (state.renderedFrames == 0L) "Starting $hostLabel video…" else "Video paused",
                     style = KiriTheme.type.title,
                     color = colors.ink
                 )
@@ -1456,10 +1596,15 @@ private fun WaitingPanel(state: SessionTelemetry, onRetry: () -> Unit) {
             Text(
                 text = when {
                     state.renderedFrames > 0 && state.decodedLayoutRev != 0 &&
-                        state.decodedLayoutRev != state.activeLayoutRev -> "Waiting for the Mac display layout to update. Retry if touch stays paused."
-                    state.videoPackets == 0L -> "Connected. If video doesn’t appear, check Screen Recording permission for Folio on your Mac."
-                    state.assembledFrames == 0L -> "Frames are arriving incomplete. Check the network and retry."
-                    else -> "Move a window on your Mac or tap Retry video."
+                        state.decodedLayoutRev != state.activeLayoutRev ->
+                        "Waiting for the $hostLabel display layout to update. Retry if touch stays paused."
+                    packets == 0L -> if (state.hostCaps.isLinux) {
+                        "Connected. If video doesn’t appear, check that folio-linux-host is capturing the display on $hostLabel."
+                    } else {
+                        "Connected. If video doesn’t appear, check Screen Recording permission for Folio on your Mac."
+                    }
+                    assembled == 0L -> "Frames are arriving incomplete. Check the network and retry."
+                    else -> "Move a window on $hostLabel or tap Retry video."
                 },
                 style = KiriTheme.type.body,
                 color = colors.inkDim

@@ -18,7 +18,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from hypr_windows import DesktopLayout
 from keymap import (
@@ -29,8 +29,6 @@ from keymap import (
     MOD_ALT_OPT,
     MOD_CMD_SUPER,
     MOD_CTRL,
-    MOD_SHIFT,
-    MODIFIER_LINUX_KEYCODES,
     MODIFIER_MACOS_KEYCODES,
     map_macos_keycode,
     modifier_mask_to_linux_keys,
@@ -182,8 +180,11 @@ class UInputInjector:
         self._rel_dev: Optional[_UInputDevice] = None
         self._kbd_dev: Optional[_UInputDevice] = None
         self._layout: Optional[DesktopLayout] = None
-        self._held_buttons: Set[int] = set()
+        self._held_buttons: Set[Tuple[_UInputDevice, int]] = set()
         self._held_keys: Set[int] = set()
+        self._synth_mods_by_key: Dict[int, List[int]] = {}
+        self._rel_rem_x: float = 0.0
+        self._rel_rem_y: float = 0.0
         self._scroll_rem_x: float = 0.0
         self._scroll_rem_y: float = 0.0
         self._wheel_rem_x: float = 0.0
@@ -227,20 +228,26 @@ class UInputInjector:
             self._release_all_locked()
 
     def _release_all_locked(self) -> None:
+        self._rel_rem_x = 0.0
+        self._rel_rem_y = 0.0
         self._scroll_rem_x = 0.0
         self._scroll_rem_y = 0.0
         self._wheel_rem_x = 0.0
         self._wheel_rem_y = 0.0
-        if self._rel_dev is not None and self._held_buttons:
-            for btn in list(self._held_buttons):
+        self._synth_mods_by_key.clear()
+        if self._held_buttons:
+            touched_devs: Set[_UInputDevice] = set()
+            for dev, btn in list(self._held_buttons):
                 try:
-                    self._rel_dev.emit(EV_KEY, btn, 0)
+                    dev.emit(EV_KEY, btn, 0)
+                    touched_devs.add(dev)
                 except OSError:
                     pass
-            try:
-                self._rel_dev.syn()
-            except OSError:
-                pass
+            for dev in touched_devs:
+                try:
+                    dev.syn()
+                except OSError:
+                    pass
             self._held_buttons.clear()
         if self._kbd_dev is not None and self._held_keys:
             for key in list(self._held_keys):
@@ -285,38 +292,55 @@ class UInputInjector:
                     if explicit:
                         self._move_abs_locked(ev.x_norm, ev.y_norm)
                 elif ev.kind == PointerKind.MOVE_RELATIVE:
-                    dx = int(round(ev.dx))
-                    dy = int(round(ev.dy))
+                    self._rel_rem_x += ev.dx
+                    self._rel_rem_y += ev.dy
+                    dx = int(round(self._rel_rem_x))
+                    dy = int(round(self._rel_rem_y))
+                    self._rel_rem_x -= dx
+                    self._rel_rem_y -= dy
                     if dx != 0 or dy != 0:
                         if dx != 0:
                             self._rel_dev.emit(EV_REL, REL_X, dx)
                         if dy != 0:
                             self._rel_dev.emit(EV_REL, REL_Y, dy)
                         self._rel_dev.syn()
-                elif ev.kind == PointerKind.LEFT_DOWN:
+                elif ev.kind in (PointerKind.LEFT_DOWN, PointerKind.RIGHT_DOWN):
+                    btn = BTN_LEFT if ev.kind == PointerKind.LEFT_DOWN else BTN_RIGHT
                     if explicit:
-                        self._move_abs_locked(ev.x_norm, ev.y_norm)
-                    self._held_buttons.add(BTN_LEFT)
-                    self._rel_dev.emit(EV_KEY, BTN_LEFT, 1)
-                    self._rel_dev.syn()
-                elif ev.kind == PointerKind.LEFT_UP:
-                    if explicit:
-                        self._move_abs_locked(ev.x_norm, ev.y_norm)
-                    self._held_buttons.discard(BTN_LEFT)
-                    self._rel_dev.emit(EV_KEY, BTN_LEFT, 0)
-                    self._rel_dev.syn()
-                elif ev.kind == PointerKind.RIGHT_DOWN:
-                    if explicit:
-                        self._move_abs_locked(ev.x_norm, ev.y_norm)
-                    self._held_buttons.add(BTN_RIGHT)
-                    self._rel_dev.emit(EV_KEY, BTN_RIGHT, 1)
-                    self._rel_dev.syn()
-                elif ev.kind == PointerKind.RIGHT_UP:
-                    if explicit:
-                        self._move_abs_locked(ev.x_norm, ev.y_norm)
-                    self._held_buttons.discard(BTN_RIGHT)
-                    self._rel_dev.emit(EV_KEY, BTN_RIGHT, 0)
-                    self._rel_dev.syn()
+                        ax, ay = self._norm_to_abs(ev.x_norm, ev.y_norm)
+                        self._abs_dev.emit(EV_ABS, ABS_X, ax)
+                        self._abs_dev.emit(EV_ABS, ABS_Y, ay)
+                        self._abs_dev.emit(EV_KEY, btn, 1)
+                        self._abs_dev.syn()
+                        self._held_buttons.add((self._abs_dev, btn))
+                    else:
+                        self._rel_dev.emit(EV_KEY, btn, 1)
+                        self._rel_dev.syn()
+                        self._held_buttons.add((self._rel_dev, btn))
+                elif ev.kind in (PointerKind.LEFT_UP, PointerKind.RIGHT_UP):
+                    btn = BTN_LEFT if ev.kind == PointerKind.LEFT_UP else BTN_RIGHT
+                    matching = [entry for entry in self._held_buttons if entry[1] == btn]
+                    if matching:
+                        for dev, held_btn in matching:
+                            self._held_buttons.discard((dev, held_btn))
+                            if explicit and dev is self._abs_dev:
+                                ax, ay = self._norm_to_abs(ev.x_norm, ev.y_norm)
+                                dev.emit(EV_ABS, ABS_X, ax)
+                                dev.emit(EV_ABS, ABS_Y, ay)
+                            dev.emit(EV_KEY, held_btn, 0)
+                            dev.syn()
+                        if explicit and not any(dev is self._abs_dev for dev, _ in matching):
+                            self._move_abs_locked(ev.x_norm, ev.y_norm)
+                    else:
+                        if explicit:
+                            ax, ay = self._norm_to_abs(ev.x_norm, ev.y_norm)
+                            self._abs_dev.emit(EV_ABS, ABS_X, ax)
+                            self._abs_dev.emit(EV_ABS, ABS_Y, ay)
+                            self._abs_dev.emit(EV_KEY, btn, 0)
+                            self._abs_dev.syn()
+                        else:
+                            self._rel_dev.emit(EV_KEY, btn, 0)
+                            self._rel_dev.syn()
                 elif ev.kind == PointerKind.SCROLL:
                     now = time.monotonic()
                     if now - self._last_scroll_time > 0.25:
@@ -393,37 +417,56 @@ class UInputInjector:
             if not self._ready or self._kbd_dev is None:
                 return
             is_mod_key = keycode in MODIFIER_MACOS_KEYCODES
-            need_synth_mods = (
-                modifiers != 0
-                and not is_mod_key
-                and self._held_keys.isdisjoint(MODIFIER_LINUX_KEYCODES)
-            )
-            synth_mods = modifier_mask_to_linux_keys(modifiers) if need_synth_mods else []
             try:
                 if is_down:
-                    for m in synth_mods:
-                        self._kbd_dev.emit(EV_KEY, m, 1)
-                        self._held_keys.add(m)
+                    if modifiers != 0 and not is_mod_key:
+                        wanted_mods = modifier_mask_to_linux_keys(modifiers)
+                        synth_mods = [m for m in wanted_mods if m not in self._held_keys]
+                        if synth_mods:
+                            for m in synth_mods:
+                                self._kbd_dev.emit(EV_KEY, m, 1)
+                                self._held_keys.add(m)
+                            existing = self._synth_mods_by_key.get(linux_key)
+                            if existing is not None:
+                                for m in synth_mods:
+                                    if m not in existing:
+                                        existing.append(m)
+                            else:
+                                self._synth_mods_by_key[linux_key] = synth_mods
                     self._held_keys.add(linux_key)
                     self._kbd_dev.emit(EV_KEY, linux_key, 1)
                     self._kbd_dev.syn()
                 else:
                     self._held_keys.discard(linux_key)
                     self._kbd_dev.emit(EV_KEY, linux_key, 0)
-                    for m in reversed(synth_mods):
-                        self._held_keys.discard(m)
-                        self._kbd_dev.emit(EV_KEY, m, 0)
+                    synth_mods = self._synth_mods_by_key.pop(linux_key, [])
+                    if synth_mods:
+                        still_needed = {
+                            m for mods in self._synth_mods_by_key.values() for m in mods
+                        }
+                        for m in reversed(synth_mods):
+                            if m not in still_needed and m in self._held_keys:
+                                self._held_keys.discard(m)
+                                self._kbd_dev.emit(EV_KEY, m, 0)
                     self._kbd_dev.syn()
             except OSError as exc:
                 log.warning("uinput key emit failed: %s", exc)
 
     @staticmethod
-    def _type_utf8_wtype(text: str) -> None:
+    def _reap_process(proc: subprocess.Popen[bytes]) -> None:
         try:
-            subprocess.Popen(
+            proc.wait()
+        except Exception:
+            pass
+
+    @classmethod
+    def _type_utf8_wtype(cls, text: str) -> None:
+        try:
+            proc = subprocess.Popen(
                 ["wtype", "--", text],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            threading.Thread(target=cls._reap_process, args=(proc,), daemon=True).start()
         except OSError as exc:
             log.warning("wtype fallback failed: %s", exc)

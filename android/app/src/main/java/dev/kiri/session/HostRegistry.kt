@@ -1,6 +1,25 @@
 package dev.kiri.session
 
 import android.content.SharedPreferences
+import dev.kiri.protocol.KiriWire
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/** Lightweight TCP connect probe to [KiriWire.CONTROL_PORT] (7710) on [Dispatchers.IO]. */
+suspend fun probeHostReachable(ip: String, timeoutMs: Int = 400): Boolean =
+    withContext(Dispatchers.IO) {
+        val address = tailscaleIpv4(ip) ?: return@withContext false
+        try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(address, KiriWire.CONTROL_PORT), timeoutMs)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
 /** One saved Folio host machine persisted in `SharedPreferences("pairing")`. */
 data class SavedHost(

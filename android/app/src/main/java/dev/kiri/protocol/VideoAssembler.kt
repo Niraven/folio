@@ -66,6 +66,7 @@ class VideoAssembler {
     private var activeCount = 0
     private var hasDelivered = false
     private var deliveredSeq = 0
+    private var deliveredLayoutRev = -1
     // Delayed parity and duplicates must not wake a rendered, static desktop.
     var framesStarted = 0L
         private set
@@ -74,6 +75,11 @@ class VideoAssembler {
 
     fun accept(packet: MediaPacket): VideoFrame? {
         val seq = packet.frameSeq
+        if (hasDelivered && packet.layoutRev != deliveredLayoutRev) {
+            for (i in 0 until activeCount) buckets[i].clear()
+            activeCount = 0
+            hasDelivered = false
+        }
         // Signed difference also handles Swift's wrapping UInt32 sequence.
         if (hasDelivered && seq - deliveredSeq <= 0) return null
         val count = packet.sliceCount
@@ -171,6 +177,7 @@ class VideoAssembler {
         activeCount = writeIdx
         hasDelivered = true
         deliveredSeq = seq
+        deliveredLayoutRev = packet.layoutRev
         return VideoFrame(bytes, packet.layoutRev, seq, packet.timestampUs, packet.flags, recovered)
     }
 

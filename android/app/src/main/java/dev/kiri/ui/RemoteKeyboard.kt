@@ -1,5 +1,6 @@
 package dev.kiri.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,6 +54,8 @@ fun RemoteKeyboard(
     var text by remember { mutableStateOf("") }
     var armedModifiers by remember { mutableIntStateOf(DeckModifier.NONE) }
     val focus = remember { FocusRequester() }
+
+    BackHandler(enabled = true) { onClose() }
 
     val sendText = {
         if (inputEnabled && text.isNotEmpty()) {

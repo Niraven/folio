@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
 import unittest
+from typing import List, Tuple
+from unittest.mock import patch
 
 from keymap import (
     KEY_0,
@@ -52,7 +55,19 @@ from kiri_wire import (
     capped_utf8,
     pair_ack_payload,
 )
-from video_capture import HevcAnnexBParser
+from uinput_injector import (
+    ABS_X,
+    ABS_Y,
+    BTN_LEFT,
+    EV_ABS,
+    EV_KEY,
+    EV_REL,
+    EV_SYN,
+    REL_X,
+    REL_Y,
+    UInputInjector,
+)
+from video_capture import EncodedAccessUnit, HevcAnnexBParser, VideoCapturePipeline
 
 
 class TestKiriWire(unittest.TestCase):
@@ -251,6 +266,181 @@ class TestKiriWire(unittest.TestCase):
         cut = capped_utf8(data, max_bytes=10)
         self.assertEqual(cut.decode("utf-8"), "€€€")
         self.assertEqual(len(cut), 9)
+
+    def test_monotonic_frame_seq_across_pipeline_restarts(self) -> None:
+        sc = b"\x00\x00\x00\x01"
+        vps = bytes([(32 << 1), 0x01, 0xAA])
+        sps = bytes([(33 << 1), 0x01, 0xBB])
+        pps = bytes([(34 << 1), 0x01, 0xCC])
+        idr = bytes([(19 << 1), 0x01, 0x80, 0x11, 0x22])
+        p1 = bytes([(1 << 1), 0x01, 0x80, 0x33])
+        p2 = bytes([(1 << 1), 0x01, 0x80, 0x44])
+        p3 = bytes([(1 << 1), 0x01, 0x80, 0x55])
+        stream = sc + vps + sc + sps + sc + pps + sc + idr + sc + p1 + sc + p2 + sc + p3
+
+        class _FakeStream:
+            def __init__(self, payload: bytes) -> None:
+                self._chunks = [payload, b""]
+
+            async def read(self, _n: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            async def readline(self) -> bytes:
+                return b""
+
+        class _FakeProc:
+            def __init__(self, payload: bytes) -> None:
+                self.pid = 999999
+                self.returncode: int | None = None
+                self.stdout = _FakeStream(payload)
+                self.stderr = _FakeStream(b"")
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        emitted: List[EncodedAccessUnit] = []
+
+        async def _run() -> None:
+            async def on_au(unit: EncodedAccessUnit) -> None:
+                emitted.append(unit)
+
+            pipeline = VideoCapturePipeline(on_access_unit=on_au)
+
+            async def fake_exec(*_args: object, **_kwargs: object) -> _FakeProc:
+                return _FakeProc(stream)
+
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                await pipeline.start("eDP-1", 1920, 1200, 60, layout_rev=1, generation=1)
+                await asyncio.sleep(0.05)
+                await pipeline.start("eDP-1", 1280, 800, 60, layout_rev=2, generation=2)
+                await asyncio.sleep(0.05)
+                await pipeline.stop()
+
+        asyncio.run(_run())
+        self.assertGreaterEqual(len(emitted), 4)
+        seqs = [u.frame_seq for u in emitted]
+        self.assertEqual(seqs, list(range(1, len(emitted) + 1)))
+        revs = {u.layout_rev for u in emitted}
+        self.assertEqual(revs, {1, 2})
+
+    def test_synthetic_modifiers_released_on_keyup_zero_stuck(self) -> None:
+        class _FakeDev:
+            def __init__(self) -> None:
+                self.events: List[Tuple[int, int, int]] = []
+
+            def emit(self, ev_type: int, code: int, value: int) -> None:
+                self.events.append((ev_type, code, value))
+
+            def syn(self) -> None:
+                self.events.append((EV_SYN, 0, 0))
+
+            def close(self) -> None:
+                pass
+
+        with patch.object(UInputInjector, "_init_devices", lambda self: None):
+            inj = UInputInjector()
+        kbd = _FakeDev()
+        inj._kbd_dev = kbd  # type: ignore[assignment]
+        inj._ready = True
+
+        # Press Cmd+C (keycode 8 = C, MOD_CTRL -> KEY_LEFTCTRL)
+        inj.inject_key(8, MOD_CTRL, True)
+        self.assertIn(KEY_LEFTCTRL, inj._held_keys)
+        self.assertIn(KEY_C, inj._held_keys)
+        self.assertEqual(inj._synth_mods_by_key.get(KEY_C), [KEY_LEFTCTRL])
+
+        # Key repeat on C must not drop recorded synthetic modifier
+        inj.inject_key(8, MOD_CTRL, True)
+        self.assertEqual(inj._synth_mods_by_key.get(KEY_C), [KEY_LEFTCTRL])
+
+        # Release C -> both C and synthesized KEY_LEFTCTRL must be released
+        inj.inject_key(8, MOD_CTRL, False)
+        self.assertEqual(inj._held_keys, set())
+        self.assertEqual(inj._synth_mods_by_key, {})
+
+        # Verify KEY_LEFTCTRL down (1) and up (0) were both emitted
+        ctrl_events = [v for (t, c, v) in kbd.events if t == EV_KEY and c == KEY_LEFTCTRL]
+        self.assertEqual(ctrl_events, [1, 0])
+
+        # Also verify release_all clears active synthetic modifiers
+        inj.inject_key(9, MOD_SHIFT, True)
+        self.assertIn(KEY_LEFTSHIFT, inj._held_keys)
+        inj.release_all()
+        self.assertEqual(inj._held_keys, set())
+        self.assertEqual(inj._synth_mods_by_key, {})
+
+    def test_subpixel_trackpad_accumulation_and_same_device_abs_click(self) -> None:
+        class _FakeDev:
+            def __init__(self) -> None:
+                self.events: List[Tuple[int, int, int]] = []
+
+            def emit(self, ev_type: int, code: int, value: int) -> None:
+                self.events.append((ev_type, code, value))
+
+            def syn(self) -> None:
+                self.events.append((EV_SYN, 0, 0))
+
+            def close(self) -> None:
+                pass
+
+        with patch.object(UInputInjector, "_init_devices", lambda self: None):
+            inj = UInputInjector()
+        abs_dev = _FakeDev()
+        rel_dev = _FakeDev()
+        inj._abs_dev = abs_dev  # type: ignore[assignment]
+        inj._rel_dev = rel_dev  # type: ignore[assignment]
+        inj._ready = True
+
+        # 10 slow trackpad deltas of +0.3px X and -0.25px Y -> should sum to +3 X and -2/-3 Y (not 0!)
+        for _ in range(10):
+            inj.inject_pointer(
+                PointerEvent(
+                    kind=PointerKind.MOVE_RELATIVE,
+                    x_norm=-1.0,
+                    y_norm=-1.0,
+                    dx=0.3,
+                    dy=-0.25,
+                )
+            )
+        total_dx = sum(v for (t, c, v) in rel_dev.events if t == EV_REL and c == REL_X)
+        total_dy = sum(v for (t, c, v) in rel_dev.events if t == EV_REL and c == REL_Y)
+        self.assertEqual(total_dx, 3)
+        self.assertIn(total_dy, (-2, -3))
+
+        # Direct touch LEFT_DOWN + LEFT_UP with explicit coords must stay on _abs_dev
+        rel_before = len(rel_dev.events)
+        inj.inject_pointer(
+            PointerEvent(
+                kind=PointerKind.LEFT_DOWN,
+                x_norm=0.5,
+                y_norm=0.5,
+                dx=0.0,
+                dy=0.0,
+            )
+        )
+        inj.inject_pointer(
+            PointerEvent(
+                kind=PointerKind.LEFT_UP,
+                x_norm=0.5,
+                y_norm=0.5,
+                dx=0.0,
+                dy=0.0,
+            )
+        )
+        self.assertEqual(len(rel_dev.events), rel_before)
+        abs_btn = [v for (t, c, v) in abs_dev.events if t == EV_KEY and c == BTN_LEFT]
+        abs_axes = [c for (t, c, _) in abs_dev.events if t == EV_ABS]
+        self.assertEqual(abs_btn, [1, 0])
+        self.assertIn(ABS_X, abs_axes)
+        self.assertIn(ABS_Y, abs_axes)
+        self.assertEqual(inj._held_buttons, set())
 
 
 if __name__ == "__main__":
