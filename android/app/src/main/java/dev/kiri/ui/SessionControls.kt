@@ -104,6 +104,7 @@ fun SessionControls(
     onSkydive: () -> Unit,
     onVoiceVoxtype: () -> Unit = {},
     onSwitchHost: (SavedHost) -> Unit = {},
+    onAddMachine: () -> Unit = {},
     onKeyboard: () -> Unit,
     onWindows: () -> Unit,
     onRefresh: () -> Unit,
@@ -158,7 +159,7 @@ fun SessionControls(
         val height = constraints.maxHeight
         val viewportMaxHeight = maxHeight
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val compact = maxWidth < 460.dp * fontScale
+        val compact = maxWidth < 480.dp * fontScale
         val ultraCompact = maxWidth < 380.dp * fontScale
         var dock by remember { mutableStateOf(IntSize.Zero) }
         val spanX by rememberUpdatedState((viewportWidth - dock.width).coerceAtLeast(0).toFloat())
@@ -406,10 +407,51 @@ fun SessionControls(
                             CheckRow("Mirror display", checked = mirror, action = onToggleMirror)
                         }
 
-                        // Switch Machine Section (hidden for single-host users; scrollable for 10+ hosts)
+                        // Switch Machine & Add Machine Section
+                        @Composable
+                        fun AddMachineRow(label: String) {
+                            val interaction = remember { MutableInteractionSource() }
+                            val pressed by interaction.collectIsPressedAsState()
+                            val pressScale by animateFloatAsState(
+                                if (pressed) 0.96f else 1f,
+                                TACTILE_SPRING,
+                                label = "AddMachinePress"
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 40.dp)
+                                    .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                    .clip(KiriTheme.shapes.chip)
+                                    .background(if (pressed) colors.elevated else Color.Transparent)
+                                    .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                                        hapticTap()
+                                        expanded = false
+                                        interactionTick++
+                                        onAddMachine()
+                                    }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "+",
+                                    style = KiriTheme.type.title.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.cobalt
+                                )
+                                Text(
+                                    text = label,
+                                    style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.cobalt,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
                         if (savedHosts.size > 1) {
-                            Spacer(Modifier.height(6.dp))
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 "SWITCH MACHINE",
@@ -486,6 +528,11 @@ fun SessionControls(
                                     }
                                 }
                             }
+                            Spacer(Modifier.height(2.dp))
+                            AddMachineRow("Add machine")
+                        } else {
+                            Spacer(Modifier.height(4.dp))
+                            AddMachineRow("Add another machine…")
                         }
 
                         // Session Actions
@@ -680,6 +727,22 @@ fun SessionControls(
                     action = onKeyboard
                 ) { tint ->
                     KeyboardIcon(tint)
+                }
+
+                // 2b. Unfolded inline quick controls: Esc + Paste (tucked in ⋯ menu on narrow cover screens)
+                if (!compact) {
+                    RailIconButton(
+                        description = "Send Escape key",
+                        action = onEsc
+                    ) { tint ->
+                        EscKeycapIcon(tint)
+                    }
+                    RailIconButton(
+                        description = "Paste phone clipboard to host",
+                        action = onPasteToMac
+                    ) { tint ->
+                        PasteIcon(tint)
+                    }
                 }
 
                 // 3. Windows icon (hidden on narrow cover display; available in menu)
@@ -906,6 +969,63 @@ private fun KeyboardIcon(tint: Color) {
             start = Offset(5.5.dp.toPx(), 11.4.dp.toPx()),
             end = Offset(size.width - 5.5.dp.toPx(), 11.4.dp.toPx()),
             strokeWidth = 1.4.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun EscKeycapIcon(tint: Color) {
+    val shape = RoundedCornerShape(5.dp)
+    Box(
+        modifier = Modifier
+            .border(1.dp, tint.copy(alpha = 0.55f), shape)
+            .padding(horizontal = 4.dp, vertical = 1.5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "Esc",
+            style = KiriTheme.type.numericTiny.copy(fontWeight = FontWeight.Medium),
+            color = tint,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun PasteIcon(tint: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val stroke = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // Clipboard board
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(3.2.dp.toPx(), 3.6.dp.toPx()),
+            size = Size(11.6.dp.toPx(), 12.6.dp.toPx()),
+            cornerRadius = CornerRadius(2.2.dp.toPx(), 2.2.dp.toPx()),
+            style = stroke
+        )
+        // Top clip
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(6.2.dp.toPx(), 1.6.dp.toPx()),
+            size = Size(5.6.dp.toPx(), 3.dp.toPx()),
+            cornerRadius = CornerRadius(1.2.dp.toPx(), 1.2.dp.toPx()),
+            style = stroke
+        )
+        // Two crisp content lines
+        drawLine(
+            color = tint.copy(alpha = 0.78f),
+            start = Offset(6.2.dp.toPx(), 9.2.dp.toPx()),
+            end = Offset(11.8.dp.toPx(), 9.2.dp.toPx()),
+            strokeWidth = 1.3.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint.copy(alpha = 0.78f),
+            start = Offset(6.2.dp.toPx(), 12.2.dp.toPx()),
+            end = Offset(10.2.dp.toPx(), 12.2.dp.toPx()),
+            strokeWidth = 1.3.dp.toPx(),
             cap = StrokeCap.Round
         )
     }

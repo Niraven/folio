@@ -21,6 +21,7 @@ import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -155,6 +156,8 @@ class MainActivity : ComponentActivity() {
     private var phoneHint by mutableStateOf<String?>(null)
     private var scanMessage by mutableStateOf<String?>(null)
     private var scanning by mutableStateOf(false)
+    private var addMachineOpen by mutableStateOf(false)
+    private var addMachineScanning by mutableStateOf(false)
     /** Only an explicit Connect or an already active session can arm retries. */
     private var activeHost by mutableStateOf<String?>(null)
     /** Bumped by every user action that has to invalidate a retry already sitting in the ladder. */
@@ -601,6 +604,59 @@ class MainActivity : ComponentActivity() {
             .addOnCompleteListener { if (!isDestroyed) scanning = false }
     }
 
+    private fun scanQrForAddMachine(
+        onScanned: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (addMachineScanning) return
+        if (GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) != ConnectionResult.SUCCESS) {
+            onError("QR scanning needs Google Play Services. Type or paste the Tailscale IPv4 instead.")
+            return
+        }
+        addMachineScanning = true
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { code ->
+                if (!isDestroyed) {
+                    val value = code.rawValue?.trim()
+                    if (value != null && tailscaleIpv4(value) != null) {
+                        onScanned(value)
+                    } else {
+                        onError("Invalid QR. Scan the Folio code containing only the host's Tailscale IPv4.")
+                    }
+                }
+            }
+            .addOnFailureListener {
+                if (!isDestroyed) {
+                    onError("QR scanning is unavailable. Type or paste the Tailscale IPv4 instead.")
+                }
+            }
+            .addOnCompleteListener { if (!isDestroyed) addMachineScanning = false }
+    }
+
+    private fun saveAndConnectAddedMachine(name: String, ip: String) {
+        val cleanIp = ip.trim()
+        if (tailscaleIpv4(cleanIp) == null) return
+        val displayName = name.trim().ifBlank { cleanIp }
+        savedHosts = hostRegistry.upsertHost(SavedHost(displayName, cleanIp, "macos"))
+        hostReachability = hostReachability + (cleanIp to true)
+        addMachineOpen = false
+        hostDraft = cleanIp
+        scanMessage = null
+        hostRegistry.selectHost(cleanIp)
+        session?.let { startSession(it, cleanIp) }
+    }
+
+    private fun saveAddedMachineOnly(name: String, ip: String) {
+        val cleanIp = ip.trim()
+        if (tailscaleIpv4(cleanIp) == null) return
+        val displayName = name.trim().ifBlank { cleanIp }
+        savedHosts = hostRegistry.upsertHost(SavedHost(displayName, cleanIp, "macos"))
+        hostReachability = hostReachability + (cleanIp to false)
+        addMachineOpen = false
+        showClipboardToast("Saved $displayName")
+    }
+
     private val serviceConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val svc = (binder as KiriSessionService.LocalBinder).getService()
@@ -672,91 +728,103 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                FolioRootScreen(
-                    geometry = geometry,
-                    telemetry = telemetry,
-                    streamStatsFlow = session?.streamStats,
-                    savedHosts = savedHosts,
-                    hostReachability = hostReachability,
-                    activeHostIp = activeHost ?: hostDraft,
-                    inbound = inbound,
-                    onProbeHosts = ::probeSavedHosts,
-                    pairingPanel = {
-                        ConnectPanel(
-                            state = telemetry,
-                            host = hostDraft,
-                            savedHosts = savedHosts,
-                            hostReachability = hostReachability,
-                            phoneHint = phoneHint,
-                            reconnecting = reconnecting,
-                            attempted = activeHost != null,
-                            canConnect = session != null,
-                            scanning = scanning,
-                            scanMessage = scanMessage,
-                            onProbeHosts = ::probeSavedHosts,
-                            onSelectHost = ::switchToHost,
-                            onRemoveHost = ::removeSavedHost,
-                            onEdit = ::editHost,
-                            onForget = ::forgetHost,
-                            onScan = ::scanHost,
-                            onCancel = ::disconnectSession,
-                            onConnect = { session?.let { startSession(it, hostDraft) } }
-                        )
-                    },
-                    micMessage = telemetry.micError ?: micMessage,
-                    onDismissMicMessage = {
-                        micMessage = null
-                        session?.dismissMicError()
-                    },
-                    onMic = ::toggleMic,
-                    onSkydive = { useMic(skydive = true) },
-                    onVoiceVoxtype = { sendMacShortcut(DeckKeycode.RIGHT_OPT_KEY, DeckModifier.OPT) },
-                    onSwitchHost = ::switchToHost,
-                    dictating = recognizer != null,
-                    onDictate = ::toggleDictation,
-                    onCancelDictation = ::cancelDictation,
-                    onAudio = {
-                        session?.let { svc ->
-                            micMessage = if (svc.setSystemAudio(!svc.telemetry.value.audioPlaying)) null
-                                else "Host audio unavailable. Wait for video and mute the microphone, then try again."
-                        }
-                    },
-                    onCancel = ::disconnectSession,
-                    onReconnect = { session?.let { startSession(it, hostDraft) } },
-                    onRetry = { session?.retryVideo() },
-                    onViewport = {
-                        viewport = it
-                        session?.measureViewport(it)
-                    },
-                    onSurface = {
-                        surface = it
-                        session?.attachSurface(it)
-                    },
-                    onDestroyed = {
-                        if (surface === it) surface = null
-                        session?.detachSurface(it)
-                    },
-                    onPointer = { session?.sendPointer(it) },
-                    onControl = { session?.sendControlFrame(it) },
-                    onRelease = { session?.releaseAllInput() },
-                    onSpotlight = {
-                        if (telemetry.hostCaps.isLinux) {
-                            sendMacShortcut(DeckKeycode.CMD_KEY, DeckModifier.CMD)
-                        } else {
-                            sendMacShortcut(DeckKeycode.SPACE, DeckModifier.CMD)
-                        }
-                    },
-                    onAppSwitch = {
-                        if (telemetry.hostCaps.isLinux) {
-                            sendMacShortcut(DeckKeycode.TAB, DeckModifier.OPT)
-                        } else {
-                            sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD)
-                        }
-                    },
-                    onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
-                    onPasteToMac = ::pastePhoneToMac,
-                    onCopyFromMac = ::copyFromMac
-                )
+                Box(Modifier.fillMaxSize()) {
+                    FolioRootScreen(
+                        geometry = geometry,
+                        telemetry = telemetry,
+                        streamStatsFlow = session?.streamStats,
+                        savedHosts = savedHosts,
+                        hostReachability = hostReachability,
+                        activeHostIp = activeHost ?: hostDraft,
+                        inbound = inbound,
+                        onProbeHosts = ::probeSavedHosts,
+                        pairingPanel = {
+                            ConnectPanel(
+                                state = telemetry,
+                                host = hostDraft,
+                                savedHosts = savedHosts,
+                                hostReachability = hostReachability,
+                                phoneHint = phoneHint,
+                                reconnecting = reconnecting,
+                                attempted = activeHost != null,
+                                canConnect = session != null,
+                                scanning = scanning,
+                                scanMessage = scanMessage,
+                                onProbeHosts = ::probeSavedHosts,
+                                onSelectHost = ::switchToHost,
+                                onRemoveHost = ::removeSavedHost,
+                                onEdit = ::editHost,
+                                onForget = ::forgetHost,
+                                onScan = ::scanHost,
+                                onCancel = ::disconnectSession,
+                                onConnect = { session?.let { startSession(it, hostDraft) } }
+                            )
+                        },
+                        micMessage = telemetry.micError ?: micMessage,
+                        onDismissMicMessage = {
+                            micMessage = null
+                            session?.dismissMicError()
+                        },
+                        onMic = ::toggleMic,
+                        onSkydive = { useMic(skydive = true) },
+                        onVoiceVoxtype = { sendMacShortcut(DeckKeycode.RIGHT_OPT_KEY, DeckModifier.OPT) },
+                        onSwitchHost = ::switchToHost,
+                        onAddMachine = { addMachineOpen = true },
+                        dictating = recognizer != null,
+                        onDictate = ::toggleDictation,
+                        onCancelDictation = ::cancelDictation,
+                        onAudio = {
+                            session?.let { svc ->
+                                micMessage = if (svc.setSystemAudio(!svc.telemetry.value.audioPlaying)) null
+                                    else "Host audio unavailable. Wait for video and mute the microphone, then try again."
+                            }
+                        },
+                        onCancel = ::disconnectSession,
+                        onReconnect = { session?.let { startSession(it, hostDraft) } },
+                        onRetry = { session?.retryVideo() },
+                        onViewport = {
+                            viewport = it
+                            session?.measureViewport(it)
+                        },
+                        onSurface = {
+                            surface = it
+                            session?.attachSurface(it)
+                        },
+                        onDestroyed = {
+                            if (surface === it) surface = null
+                            session?.detachSurface(it)
+                        },
+                        onPointer = { session?.sendPointer(it) },
+                        onControl = { session?.sendControlFrame(it) },
+                        onRelease = { session?.releaseAllInput() },
+                        onSpotlight = {
+                            if (telemetry.hostCaps.isLinux) {
+                                sendMacShortcut(DeckKeycode.CMD_KEY, DeckModifier.CMD)
+                            } else {
+                                sendMacShortcut(DeckKeycode.SPACE, DeckModifier.CMD)
+                            }
+                        },
+                        onAppSwitch = {
+                            if (telemetry.hostCaps.isLinux) {
+                                sendMacShortcut(DeckKeycode.TAB, DeckModifier.OPT)
+                            } else {
+                                sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD)
+                            }
+                        },
+                        onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
+                        onPasteToMac = ::pastePhoneToMac,
+                        onCopyFromMac = ::copyFromMac
+                    )
+
+                    AddMachineSheet(
+                        visible = addMachineOpen,
+                        scanning = addMachineScanning,
+                        onScanQr = ::scanQrForAddMachine,
+                        onConnectAndSave = ::saveAndConnectAddedMachine,
+                        onSaveAnyway = ::saveAddedMachineOnly,
+                        onDismiss = { addMachineOpen = false }
+                    )
+                }
             }
         }
     }
@@ -824,6 +892,7 @@ private fun FolioRootScreen(
     onSkydive: () -> Unit,
     onVoiceVoxtype: () -> Unit,
     onSwitchHost: (SavedHost) -> Unit,
+    onAddMachine: () -> Unit,
     dictating: Boolean,
     onDictate: () -> Unit,
     onCancelDictation: () -> Unit,
@@ -1079,6 +1148,7 @@ private fun FolioRootScreen(
                             onSkydive = onSkydive,
                             onVoiceVoxtype = onVoiceVoxtype,
                             onSwitchHost = onSwitchHost,
+                            onAddMachine = onAddMachine,
                             onKeyboard = { onCancelDictation(); keyboardOpen = !keyboardOpen },
                             onWindows = { windowsOpen = true },
                             onRefresh = { onControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = rev)) },
@@ -1553,6 +1623,259 @@ private fun ConnectPanel(
             if (reconnecting || state.connecting) {
                 TextButton(onClick = onCancel, modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)) {
                     Text("Cancel", color = colors.inkDim)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddMachineSheet(
+    visible: Boolean,
+    scanning: Boolean,
+    onScanQr: (onScanned: (String) -> Unit, onError: (String) -> Unit) -> Unit,
+    onConnectAndSave: (name: String, ip: String) -> Unit,
+    onSaveAnyway: (name: String, ip: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = KiriTheme.colors
+    val motion = KiriTheme.motion
+    BackHandler(enabled = visible) { onDismiss() }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(140, easing = motion.enter)),
+        exit = fadeOut(tween(110, easing = motion.exit))
+    ) {
+        val focus = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        val view = LocalView.current
+        val scope = rememberCoroutineScope()
+
+        var machineName by remember { mutableStateOf("") }
+        var ipDraft by remember { mutableStateOf("") }
+        var probing by remember { mutableStateOf(false) }
+        var probeOffline by remember { mutableStateOf(false) }
+        var qrMessage by remember { mutableStateOf<String?>(null) }
+
+        val cleanIp = ipDraft.trim()
+        val valid = tailscaleIpv4(cleanIp) != null
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = !probing && !scanning
+                ) {
+                    keyboard?.hide()
+                    focus.clearFocus()
+                    onDismiss()
+                }
+                .safeDrawingPadding()
+                .imePadding()
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val cardShape = RoundedCornerShape(20.dp)
+            Surface(
+                shape = cardShape,
+                color = Color(0xFF0B0F18).copy(alpha = 0.96f),
+                modifier = Modifier
+                    .animateEnterExit(
+                        enter = scaleIn(spring(dampingRatio = 0.78f, stiffness = 460f), initialScale = 0.94f),
+                        exit = scaleOut(tween(110, easing = motion.exit), targetScale = 0.96f)
+                    )
+                    .widthIn(max = 380.dp)
+                    .fillMaxWidth()
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), cardShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { /* consume backdrop taps inside card */ }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(colors.cobalt))
+                        Text("ADD MACHINE", style = KiriTheme.type.label, color = colors.inkDim)
+                        Spacer(Modifier.weight(1f))
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = !probing, role = Role.Button) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    keyboard?.hide()
+                                    focus.clearFocus()
+                                    onDismiss()
+                                }
+                                .semantics { contentDescription = "Close add machine sheet" },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("×", style = KiriTheme.type.title, color = colors.inkDim)
+                        }
+                    }
+
+                    Text(
+                        text = "Add a Linux or macOS host",
+                        style = KiriTheme.type.title,
+                        color = colors.ink
+                    )
+                    Text(
+                        text = "Enter its Tailscale IPv4 or scan the QR code shown by Folio. Your current session stays live until you switch.",
+                        style = KiriTheme.type.body,
+                        color = colors.inkDim
+                    )
+
+                    OutlinedTextField(
+                        value = machineName,
+                        onValueChange = { machineName = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Machine name (optional)") },
+                        placeholder = { Text("e.g. Citadel, Mac Studio") },
+                        singleLine = true,
+                        enabled = !probing && !scanning
+                    )
+
+                    OutlinedTextField(
+                        value = ipDraft,
+                        onValueChange = {
+                            ipDraft = it
+                            probeOffline = false
+                            qrMessage = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Tailscale IPv4") },
+                        placeholder = { Text("100.x.y.z") },
+                        textStyle = KiriTheme.type.numeric,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        singleLine = true,
+                        enabled = !probing && !scanning,
+                        isError = ipDraft.isNotEmpty() && !valid,
+                        supportingText = if (ipDraft.isNotEmpty() && !valid) {
+                            { Text("Use four numbers in 100.64.0.0–100.127.255.255, with no leading zeros or spaces.") }
+                        } else null
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            enabled = !probing && !scanning,
+                            onClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                keyboard?.hide()
+                                focus.clearFocus()
+                                qrMessage = null
+                                onScanQr(
+                                    { scannedIp ->
+                                        ipDraft = scannedIp
+                                        probeOffline = false
+                                        qrMessage = "Address filled from QR."
+                                    },
+                                    { err -> qrMessage = err }
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = if (scanning) "Scanning…" else "Scan QR",
+                                style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+                                color = colors.ink
+                            )
+                        }
+                        if (qrMessage != null) {
+                            Text(
+                                text = qrMessage!!,
+                                style = KiriTheme.type.caption,
+                                color = colors.inkDim,
+                                modifier = Modifier.padding(start = 10.dp).weight(1f, fill = false)
+                            )
+                        }
+                    }
+
+                    if (probeOffline) {
+                        val warnShape = RoundedCornerShape(10.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(warnShape)
+                                .background(colors.arm.copy(alpha = 0.12f))
+                                .border(1.dp, colors.arm.copy(alpha = 0.42f), warnShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Machine didn't respond on port 7710 — check Tailscale & Folio host",
+                                style = KiriTheme.type.body,
+                                color = colors.arm
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    onSaveAnyway(machineName, cleanIp)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = androidx.compose.foundation.BorderStroke(1.dp, colors.arm.copy(alpha = 0.55f)),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp)
+                            ) {
+                                Text(
+                                    text = "Save anyway",
+                                    style = KiriTheme.type.body.copy(fontWeight = FontWeight.Medium),
+                                    color = colors.ink
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        enabled = valid && !probing && !scanning,
+                        onClick = {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            keyboard?.hide()
+                            focus.clearFocus()
+                            probing = true
+                            probeOffline = false
+                            qrMessage = null
+                            scope.launch {
+                                val reachable = probeHostReachable(cleanIp, 500)
+                                probing = false
+                                if (reachable) {
+                                    onConnectAndSave(machineName, cleanIp)
+                                } else {
+                                    probeOffline = true
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) {
+                        if (probing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = colors.ink,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Checking host…")
+                        } else {
+                            Text("Connect & Save")
+                        }
+                    }
                 }
             }
         }

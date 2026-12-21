@@ -644,10 +644,65 @@ class FolioLinuxHost:
             log.warning("wl-copy failed: %s", exc)
 
 
+def detect_tailscale_ipv4() -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                candidate = line.strip()
+                try:
+                    addr = ipaddress.IPv4Address(candidate)
+                    if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+                        return str(addr)
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return None
+
+
+def save_paired_phone_ip(raw_ip: str) -> str:
+    addr = ipaddress.IPv4Address(raw_ip.strip())
+    if addr not in ipaddress.IPv4Network("100.64.0.0/10"):
+        raise ValueError(f"Expected a Tailscale IPv4 in 100.64.0.0/10, got {addr}")
+    PAIRED_PHONE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PAIRED_PHONE_PATH.write_text(f"{addr}\n", encoding="utf-8")
+    os.chmod(PAIRED_PHONE_PATH, 0o600)
+    return str(addr)
+
+
 async def _main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Folio Linux Host (KiriWire v1)")
+    parser.add_argument("--pair", metavar="PHONE_TAILSCALE_IP", help="Save paired phone Tailscale IPv4 and start")
+    parser.add_argument("--name", metavar="HOST_NAME", help="Display name advertised to Folio Android")
+    parser.add_argument("--monitor", metavar="OUTPUT", help="Preferred Hyprland output (e.g. eDP-1)")
+    args = parser.parse_args()
+
+    if args.pair:
+        saved = save_paired_phone_ip(args.pair)
+        log.info("Saved paired phone Tailscale IPv4: %s -> %s", saved, PAIRED_PHONE_PATH)
+
     peer_ip = load_paired_phone_ip()
-    monitor = os.environ.get("FOLIO_MONITOR", "eDP-1").strip() or "eDP-1"
-    host_name = os.environ.get("FOLIO_HOST_NAME", "Citadel").strip() or "Citadel"
+    if not peer_ip:
+        log.error(
+            "No paired phone IP configured. Run with --pair <phone-tailscale-ip> or set FOLIO_PHONE_IP."
+        )
+        raise SystemExit(2)
+
+    default_name = socket.gethostname().split(".")[0] or "Linux"
+    monitor = (args.monitor or os.environ.get("FOLIO_MONITOR", "eDP-1")).strip() or "eDP-1"
+    host_name = (args.name or os.environ.get("FOLIO_HOST_NAME", default_name)).strip() or default_name
+    local_ts = detect_tailscale_ipv4()
+    if local_ts:
+        log.info("Add this machine in Folio Android (+ Add machine): name=%s ip=%s", host_name, local_ts)
 
     host = FolioLinuxHost(peer_ip=peer_ip, preferred_monitor=monitor, host_name=host_name)
     await host.start()
