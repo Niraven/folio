@@ -13,4 +13,15 @@ class HostControlReaderTest {
         assertTrue(reader.read(wire, 12).isEmpty())
         assertEquals(listOf(pong, agent), reader.read(wire.copyOfRange(12, wire.size)))
     }
+
+    @Test fun decodesPairAckJsonWhileSkippingMediaFecPackets() {
+        val reader = HostControlReader()
+        val fec = MediaPacket(MediaKind.VIDEO_FEC_PARITY, 0, 1, 2, 1, 1, 999L, byteArrayOf(0, 1, 2, 3)).encode()
+        val pairAck = ControlFrame(
+            ControlType.PAIR_ACK,
+            payload = """{"os":"linux","name":"Citadel","caps":["mirror","clipboard"]}""".toByteArray()
+        )
+        val wire = fec + pairAck.encode()
+        assertEquals(listOf(pairAck), reader.read(wire))
+    }
 }

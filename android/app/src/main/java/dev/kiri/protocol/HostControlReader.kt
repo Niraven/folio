@@ -3,7 +3,7 @@ package dev.kiri.protocol
 import java.nio.ByteBuffer
 
 /** Swift may prefix replies with unframed TCP video until it sees the UDP prime.
- * Skip media (types 1/2, also reserved for an unused handshake) and resync on KIRI. */
+ * Skip raw media slices (type 1) and non-JSON type-2 FEC packets, and resync on KIRI. */
 internal class HostControlReader {
     private var pending = ByteArray(0)
 
@@ -14,8 +14,7 @@ internal class HostControlReader {
         val frames = mutableListOf<ControlFrame>()
         while (bytes.size - offset >= KiriWire.CONTROL_HEADER_SIZE) {
             val type = ControlType.from(bytes[offset + 4])
-            if (buffer.getInt(offset) != KiriWire.MAGIC || type == null ||
-                type == ControlType.HELLO || type == ControlType.PAIR_ACK) {
+            if (buffer.getInt(offset) != KiriWire.MAGIC || type == null || type == ControlType.HELLO) {
                 offset++
                 continue
             }
@@ -23,6 +22,18 @@ internal class HostControlReader {
             if (size !in 0..256 * 1024) {
                 offset++
                 continue
+            }
+            if (type == ControlType.PAIR_ACK) {
+                if (size !in 2..4096) {
+                    offset++
+                    continue
+                }
+                if (bytes.size - offset >= KiriWire.CONTROL_HEADER_SIZE + 1 &&
+                    bytes[offset + KiriWire.CONTROL_HEADER_SIZE] != '{'.code.toByte()
+                ) {
+                    offset++
+                    continue
+                }
             }
             val (frame, consumed) = ControlFrame.decode(bytes, offset) ?: break
             frames.add(frame)
