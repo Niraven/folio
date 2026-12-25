@@ -50,6 +50,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     private var recentLossTimestampsUs: [UInt64] = []
     private static let minBitrateBps = 5_000_000
     private static let maxBitrateBps = 20_000_000
+    private static let lanMaxBitrateBps = 22_000_000
     private var loggedEncode = false
     private var loggedDimensionMismatch = false
     private var watchdogTimer: DispatchSourceTimer?
@@ -235,6 +236,32 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
                     hostLog("[KiriHost] AIMD step down bitrate=\(reduced / 1_000_000)Mbps")
                 }
                 self.recentLossTimestampsUs.removeAll()
+            }
+        }
+    }
+
+    /// Proactive AIMD congestion control driven by receiver STREAM_FEEDBACK telemetry.
+    public func applyReceiverFeedback(rttMs: UInt16, lossPermille: UInt16) {
+        queue.async {
+            let now = Self.monotonicMicros()
+            if lossPermille >= 20 {
+                self.lastLossEventUs = now
+                self.lastBitrateRampUs = now
+                let reduced = max(Self.minBitrateBps, Int(Double(self.bitrateBps) * 0.80))
+                if reduced < self.bitrateBps {
+                    self.applyBitrateLocked(reduced)
+                    hostLog("[KiriHost] Feedback AIMD step down (rtt=\(rttMs)ms loss=\(lossPermille)‰) bitrate=\(reduced / 1_000_000)Mbps")
+                }
+            } else if lossPermille == 0 && rttMs <= 15 {
+                guard self.bitrateBps < Self.lanMaxBitrateBps,
+                      now &- self.lastLossEventUs >= 8_000_000,
+                      now &- self.lastBitrateRampUs >= 8_000_000 else { return }
+                self.lastBitrateRampUs = now
+                let next = min(Self.lanMaxBitrateBps, self.bitrateBps + 1_500_000)
+                if next > self.bitrateBps {
+                    self.applyBitrateLocked(next)
+                    hostLog("[KiriHost] Feedback AIMD LAN ramp (rtt=\(rttMs)ms) bitrate=\(next / 1_000_000)Mbps")
+                }
             }
         }
     }

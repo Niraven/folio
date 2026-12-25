@@ -432,6 +432,11 @@ final class KiriHostCoordinator {
                 hostLog("[KiriHost] Synced clipboard from phone (\(text.utf8.count) bytes)")
             }
 
+        case .streamFeedback:
+            guard let fb = StreamFeedback.decode(frame.payload) else { return }
+            pipeline.applyReceiverFeedback(rttMs: fb.rttMs, lossPermille: fb.lossPermille)
+            transport.applyReceiverFeedback(rttMs: fb.rttMs, lossPermille: fb.lossPermille)
+
         default:
             break
         }

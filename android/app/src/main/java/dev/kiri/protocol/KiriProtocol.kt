@@ -37,6 +37,7 @@ enum class ControlType(val code: Byte) {
     AGENT_STOP(0x42),
     AGENT_STOP_ACK(0x43),
     CLIPBOARD_SYNC(0x50),
+    STREAM_FEEDBACK(0x51),
     SYSTEM_AUDIO_ENABLE(0x70);
 
     companion object {
@@ -58,6 +59,7 @@ enum class ControlType(val code: Byte) {
             0x42 -> AGENT_STOP
             0x43 -> AGENT_STOP_ACK
             0x50 -> CLIPBOARD_SYNC
+            0x51 -> STREAM_FEEDBACK
             0x70 -> SYSTEM_AUDIO_ENABLE
             else -> null
         }
@@ -224,6 +226,37 @@ data class PointerEvent(
     }
 }
 
+data class StreamFeedback(
+    val rttMs: Int,
+    val lossPermille: Int,
+    val fps: Int,
+    val jitterMs: Int,
+    val rxKbps: Int
+) {
+    fun encode(): ByteArray {
+        val buf = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
+        buf.putShort(rttMs.coerceIn(0, 0xFFFF).toShort())
+        buf.putShort(lossPermille.coerceIn(0, 0xFFFF).toShort())
+        buf.putShort(fps.coerceIn(0, 0xFFFF).toShort())
+        buf.putShort(jitterMs.coerceIn(0, 0xFFFF).toShort())
+        buf.putInt(rxKbps.coerceAtLeast(0))
+        return buf.array()
+    }
+
+    companion object {
+        fun decode(payload: ByteArray): StreamFeedback? {
+            if (payload.size < 12) return null
+            return StreamFeedback(
+                rttMs = readUShortBE(payload, 0),
+                lossPermille = readUShortBE(payload, 2),
+                fps = readUShortBE(payload, 4),
+                jitterMs = readUShortBE(payload, 6),
+                rxKbps = readIntBE(payload, 8)
+            )
+        }
+    }
+}
+
 data class MediaPacket(
     val kind: MediaKind,
     val flags: Int,
@@ -293,9 +326,11 @@ object KiriFec {
     ): List<MediaPacket> {
         val mtu = KiriWire.MAX_UDP_SLICE_PAYLOAD
         val total = maxOf(1, (frameData.size + mtu - 1) / mtu)
-        val emitParity = includeParity && total >= 2
-        val out = ArrayList<MediaPacket>(total + if (emitParity) 1 else 0)
-        val parityBuf = if (emitParity) ByteArray(4 + minOf(mtu, frameData.size)) else null
+        val useStriped = includeParity && total > 12
+        val emitLegacyParity = includeParity && total in 2..12
+        val stripeCountEstimate = if (useStriped) (total + 7) / 8 else 0
+        val out = ArrayList<MediaPacket>(total + (if (emitLegacyParity) 1 else 0) + stripeCountEstimate)
+        val parityBuf = if (emitLegacyParity) ByteArray(4 + minOf(mtu, frameData.size)) else null
         if (parityBuf != null) writeIntBE(parityBuf, 0, frameData.size)
 
         for (i in 0 until total) {
@@ -310,6 +345,36 @@ object KiriFec {
 
         if (parityBuf != null) {
             out.add(MediaPacket(MediaKind.VIDEO_FEC_PARITY, flags, layoutRev, frameSeq, total, total, timestampUs, parityBuf))
+        } else if (useStriped) {
+            val stripeSize = 8
+            var groupStart = 0
+            var g = 0
+            while (groupStart < total) {
+                val remaining = total - groupStart
+                val groupCount = if (remaining == stripeSize + 1) remaining else minOf(stripeSize, remaining)
+                val stripeBuf = ByteArray(8 + mtu)
+                writeIntBE(stripeBuf, 0, frameData.size)
+                writeUShortBE(stripeBuf, 4, groupStart)
+                writeUShortBE(stripeBuf, 6, groupCount)
+                for (i in groupStart until groupStart + groupCount) {
+                    val chunk = out[i].payload
+                    xorInto(stripeBuf, 8, chunk, chunk.size)
+                }
+                out.add(
+                    MediaPacket(
+                        MediaKind.VIDEO_FEC_PARITY,
+                        flags,
+                        layoutRev,
+                        frameSeq,
+                        total + 1 + g,
+                        total,
+                        timestampUs,
+                        stripeBuf
+                    )
+                )
+                groupStart += groupCount
+                g++
+            }
         }
         return out
     }
@@ -437,6 +502,11 @@ internal fun writeIntBE(bytes: ByteArray, offset: Int, value: Int) {
 internal fun readUShortBE(bytes: ByteArray, offset: Int): Int =
     ((bytes[offset].toInt() and 0xFF) shl 8) or
         (bytes[offset + 1].toInt() and 0xFF)
+
+internal fun writeUShortBE(bytes: ByteArray, offset: Int, value: Int) {
+    bytes[offset] = (value ushr 8).toByte()
+    bytes[offset + 1] = value.toByte()
+}
 
 internal fun readU48BE(bytes: ByteArray, offset: Int): Long =
     ((bytes[offset].toLong() and 0xFF) shl 40) or

@@ -266,4 +266,63 @@ class VideoAssemblerTest {
         assertEquals(1, deliveredNew1.seq)
         assertArrayEquals(newFrame1, deliveredNew1.bytes)
     }
+
+    @Test fun stripedFecRecoversFiveLostSlicesAcrossFiveStripes() {
+        // 40 slices (39 full * 1360 + 500 tail = 53540 bytes) -> 5 stripes of 8 slices each.
+        val frameLen = 39 * KiriWire.MAX_UDP_SLICE_PAYLOAD + 500
+        val frame = ByteArray(frameLen) { ((it * 31 + 17) and 0xFF).toByte() }
+        val pkts = KiriFec.sliceFrame(frame, MediaFlags.HEVC or MediaFlags.KEYFRAME, 1, 900, 123_456L, true)
+
+        val dataPkts = pkts.filter { it.kind == MediaKind.VIDEO_SLICE }
+        val parityPkts = pkts.filter { it.kind == MediaKind.VIDEO_FEC_PARITY }
+        assertEquals(40, dataPkts.size)
+        assertEquals(5, parityPkts.size)
+        assertEquals(listOf(41, 42, 43, 44, 45), parityPkts.map { it.sliceIdx })
+
+        // Drop 1 slice from each of the 5 stripes (including the short tail slice 39 in stripe 4).
+        val dropped = setOf(0, 11, 19, 28, 39)
+        val wire = dataPkts.filter { it.sliceIdx !in dropped } + parityPkts
+
+        val assembler = VideoAssembler()
+        val delivered = wire.mapNotNull(assembler::accept).single()
+        assertTrue(delivered.recovered)
+        assertEquals(0, assembler.lost)
+        assertArrayEquals(frame, delivered.bytes)
+    }
+
+    @Test fun outOfOrderStripedParityArrivingFirstRecoversWhenNeighborsArrive() {
+        val frameLen = 40 * KiriWire.MAX_UDP_SLICE_PAYLOAD - 123
+        val frame = ByteArray(frameLen) { ((it * 19 + 3) and 0xFF).toByte() }
+        val pkts = KiriFec.sliceFrame(frame, MediaFlags.HEVC, 2, 901, 200_000L, true)
+
+        val dataPkts = pkts.filter { it.kind == MediaKind.VIDEO_SLICE }
+        val parityPkts = pkts.filter { it.kind == MediaKind.VIDEO_FEC_PARITY }
+        assertEquals(40, dataPkts.size)
+        assertEquals(5, parityPkts.size)
+
+        // Deliver ALL 5 striped parity packets BEFORE any data slices, dropping 1 slice per stripe.
+        val dropped = setOf(3, 8, 23, 30, 39)
+        val wire = parityPkts + dataPkts.filter { it.sliceIdx !in dropped }.reversed()
+
+        val assembler = VideoAssembler()
+        val delivered = wire.mapNotNull(assembler::accept).single()
+        assertTrue(delivered.recovered)
+        assertEquals(0, assembler.lost)
+        assertArrayEquals(frame, delivered.bytes)
+    }
+
+    @Test fun legacyWholeFrameParityStillWorksIdenticallyForSmallFrames() {
+        val frame = ByteArray(10 * KiriWire.MAX_UDP_SLICE_PAYLOAD + 77) { ((it * 13 + 5) and 0xFF).toByte() }
+        val pkts = KiriFec.sliceFrame(frame, MediaFlags.HEVC, 1, 902, 300_000L, true)
+        assertEquals(12, pkts.size) // 11 data + 1 legacy parity
+        assertEquals(MediaKind.VIDEO_FEC_PARITY, pkts.last().kind)
+        assertEquals(11, pkts.last().sliceIdx)
+        assertEquals(11, pkts.last().sliceCount)
+
+        val assembler = VideoAssembler()
+        val delivered = pkts.filterIndexed { i, _ -> i != 5 }.mapNotNull(assembler::accept).single()
+        assertTrue(delivered.recovered)
+        assertEquals(0, assembler.lost)
+        assertArrayEquals(frame, delivered.bytes)
+    }
 }

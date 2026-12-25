@@ -16,6 +16,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -129,6 +132,7 @@ import kotlin.math.roundToInt
 
 /** A connect attempt still unsettled after this long is treated as lost and the ladder continues. */
 private const val ATTEMPT_SETTLE_TIMEOUT_MS = 15_000L
+private const val MOUSE_SCROLL_SCALE = 32f
 
 class MainActivity : ComponentActivity() {
     private val postureEngine = PostureEngine()
@@ -161,6 +165,8 @@ class MainActivity : ComponentActivity() {
     private var addMachineOpen by mutableStateOf(false)
     private var addMachineScanning by mutableStateOf(false)
     private var streamQualityMode by mutableStateOf(StreamQualityMode.AUTO)
+    private var localCursorEnabled by mutableStateOf(true)
+    private var pendingSharedText: String? = null
     /** Only an explicit Connect or an already active session can arm retries. */
     private var activeHost by mutableStateOf<String?>(null)
     /** Bumped by every user action that has to invalidate a retry already sitting in the ladder. */
@@ -404,6 +410,10 @@ class MainActivity : ComponentActivity() {
                 wasConnected = true
             }
             reconnecting = false
+            pendingSharedText?.let { shared ->
+                pendingSharedText = null
+                flushSharedText(svc, state, shared)
+            }
             return
         }
         if (wasConnected) {
@@ -503,6 +513,25 @@ class MainActivity : ComponentActivity() {
     private fun showClipboardToast(message: String) {
         clipboardToast?.cancel()
         clipboardToast = Toast.makeText(this, message, Toast.LENGTH_SHORT).also { it.show() }
+    }
+
+    private fun handleShareIntent(incoming: Intent?) {
+        if (incoming?.action != Intent.ACTION_SEND || incoming.type?.startsWith("text/") != true) return
+        val text = incoming.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotEmpty() } ?: return
+        incoming.removeExtra(Intent.EXTRA_TEXT)
+        val svc = session
+        if (telemetry.connected && svc != null) {
+            flushSharedText(svc, telemetry, text)
+        } else {
+            pendingSharedText = text
+        }
+    }
+
+    private fun flushSharedText(svc: KiriSessionService, state: SessionTelemetry, text: String) {
+        lastSyncedClipboard = text
+        svc.sendClipboard(text)
+        val label = state.hostCaps.name.ifBlank { if (state.hostCaps.isLinux) "Linux" else "Mac" }
+        showClipboardToast("Sent to $label clipboard")
     }
 
     private fun readPhoneClipboard(): String? {
@@ -707,6 +736,8 @@ class MainActivity : ComponentActivity() {
         savedHosts = hostRegistry.loadHosts()
         hostDraft = hostRegistry.activeHostIp(BuildConfig.MAC_IP)
         streamQualityMode = StreamQualityMode.fromId(pairingPrefs.getString("stream_quality_mode", null))
+        localCursorEnabled = pairingPrefs.getBoolean("local_cursor_enabled", true)
+        handleShareIntent(intent)
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
         startForegroundService(intent)
@@ -822,6 +853,11 @@ class MainActivity : ComponentActivity() {
                             showClipboardToast("Stream quality: ${next.label}")
                         },
                         streamQualityMode = streamQualityMode,
+                        localCursorEnabled = localCursorEnabled,
+                        onToggleLocalCursor = {
+                            localCursorEnabled = !localCursorEnabled
+                            pairingPrefs.edit().putBoolean("local_cursor_enabled", localCursorEnabled).apply()
+                        },
                         onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
                         onPasteToMac = ::pastePhoneToMac,
                         onCopyFromMac = ::copyFromMac
@@ -838,6 +874,56 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (telemetry.connected && telemetry.renderedFrames > 0L && !addMachineOpen &&
+            event.deviceId > 0 && !event.isSystem
+        ) {
+            val action = event.action
+            if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
+                val mapped = HardwareInputBridge.mapAndroidKeyEvent(
+                    keyCode = event.keyCode,
+                    metaState = event.metaState,
+                    unicodeChar = event.unicodeChar,
+                    isDown = action == KeyEvent.ACTION_DOWN
+                )
+                if (mapped != null) {
+                    session?.sendControlFrame(DeckWire.keyFrame(mapped, telemetry.activeLayoutRev, 0))
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (telemetry.connected && telemetry.renderedFrames > 0L && !addMachineOpen &&
+            event.isFromSource(InputDevice.SOURCE_CLASS_POINTER) &&
+            event.actionMasked == MotionEvent.ACTION_SCROLL
+        ) {
+            val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+            if (vScroll != 0f || hScroll != 0f) {
+                session?.sendPointer(
+                    PointerEvent(
+                        kind = PointerKind.SCROLL,
+                        xNorm = -1f,
+                        yNorm = -1f,
+                        dx = -hScroll * MOUSE_SCROLL_SCALE,
+                        dy = vScroll * MOUSE_SCROLL_SCALE
+                    )
+                )
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -921,6 +1007,8 @@ private fun FolioRootScreen(
     onAppSwitch: () -> Unit,
     streamQualityMode: StreamQualityMode,
     onToggleStreamQuality: () -> Unit,
+    localCursorEnabled: Boolean,
+    onToggleLocalCursor: () -> Unit,
     onEsc: () -> Unit,
     onPasteToMac: () -> Unit,
     onCopyFromMac: () -> Unit
@@ -980,11 +1068,24 @@ private fun FolioRootScreen(
     var axBannerDismissed by remember(telemetry.connected, telemetry.macAccessibilityMissing) { mutableStateOf(false) }
 
     LaunchedEffect(inbound) { inbound?.let(switcher::onControlFrame) }
-    LaunchedEffect(viewport, posture, scale, mirror, streamQualityMode, telemetry.wanRttBucket, telemetry.wanConstrained) {
+    LaunchedEffect(
+        viewport,
+        posture,
+        scale,
+        mirror,
+        streamQualityMode,
+        telemetry.wanRttBucket,
+        telemetry.lan120Bucket,
+        telemetry.wanConstrained
+    ) {
         if (viewport.width >= 64 && viewport.height >= 64) {
             // IME and fold animations report intermediate sizes on every frame.
             delay(180L)
-            val effectiveRtt = if (telemetry.wanRttBucket) StreamAdaptation.WAN_RTT_THRESHOLD_MS + 10f else 0f
+            val effectiveRtt = when {
+                telemetry.wanRttBucket -> StreamAdaptation.WAN_RTT_THRESHOLD_MS + 10f
+                telemetry.lan120Bucket -> 5f
+                else -> 20f
+            }
             onViewport(
                 StreamAdaptation.effectiveResizeRequest(
                     viewportWidth = viewport.width,
@@ -1015,6 +1116,7 @@ private fun FolioRootScreen(
                     zoom = zoom,
                     onZoomChange = { zoom = it },
                     inputMode = inputMode,
+                    localCursorActive = inputMode == SurfaceInputMode.TRACKPAD && localCursorEnabled && ready,
                     onSurface = onSurface,
                     onDestroyed = onDestroyed,
                     onPointer = onPointer
@@ -1204,6 +1306,8 @@ private fun FolioRootScreen(
                                     SurfaceInputMode.DIRECT
                                 }
                             },
+                            localCursorEnabled = localCursorEnabled,
+                            onToggleLocalCursor = onToggleLocalCursor,
                             onMic = onMic,
                             onSkydive = onSkydive,
                             onVoiceVoxtype = onVoiceVoxtype,
@@ -1284,6 +1388,7 @@ private fun MacSurface(
     zoom: ViewportTransform,
     onZoomChange: (ViewportTransform) -> Unit,
     inputMode: SurfaceInputMode,
+    localCursorActive: Boolean,
     onSurface: (android.view.Surface) -> Unit,
     onDestroyed: (android.view.Surface) -> Unit,
     onPointer: (PointerEvent) -> Unit
@@ -1293,6 +1398,7 @@ private fun MacSurface(
     val latestOnZoomChange by rememberUpdatedState(onZoomChange)
     val latestViewport by rememberUpdatedState(viewport)
     val latestFitSize by rememberUpdatedState(fitSize)
+    val localCursorState = remember { LocalCursorState() }
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     val touchController = remember(density) {
         SurfaceTouchController(
@@ -1323,7 +1429,8 @@ private fun MacSurface(
                     )
                 )
             },
-            density = density
+            density = density,
+            onLocalCursorMove = { nx, ny -> localCursorState.onMove(nx, ny) }
         )
     }
     val latestTouchController by rememberUpdatedState(touchController)
@@ -1387,6 +1494,13 @@ private fun MacSurface(
                 touchCue?.let { drawCircle(cueColor, radius = 7.dp.toPx(), center = it, alpha = 0.4f) }
             }
         }
+        LocalCursorOverlay(
+            state = localCursorState,
+            enabled = localCursorActive,
+            fitSize = fitSize,
+            zoom = zoom,
+            modifier = Modifier.matchParentSize()
+        )
     }
 }
 

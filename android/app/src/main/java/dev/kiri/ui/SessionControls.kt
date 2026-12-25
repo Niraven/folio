@@ -103,6 +103,8 @@ fun SessionControls(
     onToggleFill: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleInputMode: () -> Unit,
+    localCursorEnabled: Boolean = true,
+    onToggleLocalCursor: () -> Unit = {},
     onMic: () -> Unit,
     onSkydive: () -> Unit,
     onVoiceVoxtype: () -> Unit = {},
@@ -400,6 +402,7 @@ fun SessionControls(
                         }
 
                         CheckRow("Screen as trackpad", checked = pad, action = onToggleInputMode)
+                        CheckRow("Instant local cursor", checked = localCursorEnabled, action = onToggleLocalCursor)
                         if (canFill || isZoomed) {
                             CheckRow("Fill screen", checked = isZoomed, action = onToggleFill)
                         }

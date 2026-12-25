@@ -231,7 +231,7 @@ class VideoCapturePipeline:
             self._monitor = monitor
             self._width = max(2, (width // 2) * 2)
             self._height = max(2, (height // 2) * 2)
-            self._fps = max(30, min(60, fps))
+            self._fps = max(30, min(120, fps))
             self._layout_rev = layout_rev
             self._generation = generation
             self._bitrate_kbps = bitrate_kbps

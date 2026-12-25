@@ -173,6 +173,24 @@ public final class TransportServer: @unchecked Sendable {
         }
     }
 
+    /// Proactive UDP burst pacing driven by receiver STREAM_FEEDBACK telemetry.
+    func applyReceiverFeedback(rttMs: UInt16, lossPermille: UInt16) {
+        queue.async {
+            if lossPermille >= 20 || rttMs >= 35 {
+                self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
+                if self.udpBurstSize != 4 {
+                    self.udpBurstSize = 4
+                    hostLog("[KiriHost] Feedback UDP pacing stepped down to 4 pkts/ms (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
+                }
+            } else if lossPermille == 0 && rttMs <= 15 {
+                if self.udpBurstSize < 10 {
+                    self.udpBurstSize = 10
+                    hostLog("[KiriHost] Feedback UDP pacing raised to 10 pkts/ms (clean LAN rtt=\(rttMs)ms)")
+                }
+            }
+        }
+    }
+
     // Adaptive UDP burst pacing: 8 pkts/ms (~72 Mbps) on clean LAN, 4 pkts/ms (~36 Mbps) during WAN loss.
     private final class Burst: @unchecked Sendable {
         var remaining = 0
@@ -231,6 +249,8 @@ public final class TransportServer: @unchecked Sendable {
         activeUdpConn = nil
         udpReady = false
         controlReady = false
+        udpBurstSize = 8
+        lastPacingDropUs = 0
         guard let control = activeControlConn else { return }
         activeControlConn = nil
         control.cancel()

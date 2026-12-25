@@ -52,6 +52,7 @@ from kiri_wire import (
     PointerEvent,
     PointerKind,
     ResizeRequest,
+    StreamFeedback,
     capped_utf8,
     pair_ack_payload,
 )
@@ -197,6 +198,109 @@ class TestKiriWire(unittest.TestCase):
         )
         self.assertEqual(len(tiny_pkts), 1)
         self.assertEqual(tiny_pkts[0].kind, MediaKind.VIDEO_SLICE)
+
+    def test_stream_feedback_12byte_be_roundtrip(self) -> None:
+        self.assertEqual(int(ControlType.STREAM_FEEDBACK), 0x51)
+        fb = StreamFeedback(rtt_ms=14, loss_permille=25, fps=120, jitter_ms=3, rx_kbps=18_500)
+        raw = fb.encode()
+        self.assertEqual(len(raw), 12)
+        self.assertEqual(struct.unpack("!HHHHI", raw), (14, 25, 120, 3, 18_500))
+        self.assertEqual(StreamFeedback.decode(raw), fb)
+        self.assertIsNone(StreamFeedback.decode(raw[:11]))
+
+        frame = ControlFrame(type=ControlType.STREAM_FEEDBACK, layout_rev=2, seq=9, payload=raw)
+        buf = bytearray(frame.encode())
+        decoded_frame = ControlFrame.decode_from_buffer(buf)
+        self.assertEqual(decoded_frame, frame)
+
+    def test_striped_xor_fec_40_slices_interleaved_and_multi_recovery(self) -> None:
+        # 39 full slices + 1 partial slice = 40 slices -> 5 stripes of 8
+        frame = bytes((i * 53 + 7) & 0xFF for i in range(FOLD_VIDEO_SLICE_PAYLOAD * 39 + 511))
+        packets = KiriFec.slice_frame(
+            frame_data=frame,
+            flags=MediaFlags.HEVC | MediaFlags.KEYFRAME,
+            layout_rev=4,
+            frame_seq=77,
+            timestamp_us=987654321,
+            include_parity=True,
+            slice_payload=FOLD_VIDEO_SLICE_PAYLOAD,
+        )
+        # 40 data slices + 5 striped parity packets = 45 packets
+        self.assertEqual(len(packets), 45)
+
+        # Verify interleaving: 8 data slices followed immediately by 1 parity packet per stripe
+        parity_pkts: List[MediaPacket] = []
+        data_pkts: List[MediaPacket] = []
+        for g in range(5):
+            block = packets[g * 9 : (g + 1) * 9]
+            for j in range(8):
+                self.assertEqual(block[j].kind, MediaKind.VIDEO_SLICE)
+                self.assertEqual(block[j].slice_idx, g * 8 + j)
+                self.assertEqual(block[j].slice_count, 40)
+                data_pkts.append(block[j])
+            par = block[8]
+            self.assertEqual(par.kind, MediaKind.VIDEO_FEC_PARITY)
+            self.assertEqual(par.slice_idx, 40 + 1 + g)
+            self.assertGreater(par.slice_idx, par.slice_count)
+            self.assertEqual(par.slice_count, 40)
+            self.assertEqual(len(par.payload), 8 + FOLD_VIDEO_SLICE_PAYLOAD)
+            orig_len, group_start, group_count = struct.unpack_from("!IHH", par.payload, 0)
+            self.assertEqual(orig_len, len(frame))
+            self.assertEqual(group_start, g * 8)
+            self.assertEqual(group_count, 8)
+            parity_pkts.append(par)
+
+        # Drop 1 slice in EVERY stripe simultaneously (including the short last slice #39)
+        dropped = {0, 11, 19, 28, 39}
+        received = {p.slice_idx: p.payload for p in data_pkts if p.slice_idx not in dropped}
+        recovered = KiriFec.reassemble_striped(
+            received,
+            [p.payload for p in parity_pkts],
+            slice_count=40,
+        )
+        self.assertEqual(recovered, frame)
+
+        # 17 slices: trailing 1-slice remainder merges into previous stripe -> groups (0,8) and (8,9)
+        frame17 = bytes((i * 29 + 3) & 0xFF for i in range(FOLD_VIDEO_SLICE_PAYLOAD * 16 + 100))
+        pkts17 = KiriFec.slice_frame(
+            frame_data=frame17,
+            flags=MediaFlags.HEVC | MediaFlags.KEYFRAME,
+            layout_rev=1,
+            frame_seq=17,
+            timestamp_us=1700,
+            include_parity=True,
+            slice_payload=FOLD_VIDEO_SLICE_PAYLOAD,
+        )
+        self.assertEqual(len(pkts17), 19)  # 17 data + 2 parity
+        par17 = [p for p in pkts17 if p.kind == MediaKind.VIDEO_FEC_PARITY]
+        self.assertEqual(len(par17), 2)
+        self.assertEqual(struct.unpack_from("!IHH", par17[0].payload, 0), (len(frame17), 0, 8))
+        self.assertEqual(struct.unpack_from("!IHH", par17[1].payload, 0), (len(frame17), 8, 9))
+        received17 = {p.slice_idx: p.payload for p in pkts17 if p.kind == MediaKind.VIDEO_SLICE and p.slice_idx not in (3, 16)}
+        self.assertEqual(
+            KiriFec.reassemble_striped(received17, [p.payload for p in par17], slice_count=17),
+            frame17,
+        )
+
+    def test_small_frame_12_slices_uses_legacy_single_parity(self) -> None:
+        frame12 = bytes((i * 19 + 5) & 0xFF for i in range(FOLD_VIDEO_SLICE_PAYLOAD * 11 + 200))
+        pkts = KiriFec.slice_frame(
+            frame_data=frame12,
+            flags=MediaFlags.HEVC,
+            layout_rev=1,
+            frame_seq=12,
+            timestamp_us=1200,
+            include_parity=True,
+            slice_payload=FOLD_VIDEO_SLICE_PAYLOAD,
+        )
+        self.assertEqual(len(pkts), 13)  # 12 data + 1 legacy parity
+        par = pkts[-1]
+        self.assertEqual(par.kind, MediaKind.VIDEO_FEC_PARITY)
+        self.assertEqual(par.slice_idx, 12)
+        self.assertEqual(par.slice_count, 12)
+        self.assertEqual(len(par.payload), 4 + FOLD_VIDEO_SLICE_PAYLOAD)
+        received = {p.slice_idx: p.payload for p in pkts[:12] if p.slice_idx != 11}
+        self.assertEqual(KiriFec.reassemble(received, par.payload, slice_count=12), frame12)
 
     def test_pair_ack_json(self) -> None:
         raw = pair_ack_payload("Citadel")

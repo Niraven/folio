@@ -65,14 +65,15 @@ object StreamAdaptation {
                 else -> Int.MAX_VALUE
             }
         }
+        val targetFps = if (mode != StreamQualityMode.SMOOTH && !wanConstrained && rttMs in 0.1f..12f) 120 else 60
         val longEdge = maxOf(rawW, rawH)
         if (longEdge <= maxLongEdge) {
-            return ResizeRequest(rawW, rawH, scaleX100, 60, posture, mirror = mirror)
+            return ResizeRequest(rawW, rawH, scaleX100, targetFps, posture, mirror = mirror)
         }
         val factor = maxLongEdge.toDouble() / longEdge.toDouble()
         val scaledW = ((rawW * factor).roundToInt() and -2).coerceAtLeast(64)
         val scaledH = ((rawH * factor).roundToInt() and -2).coerceAtLeast(64)
-        return ResizeRequest(scaledW, scaledH, scaleX100, 60, posture, mirror = mirror)
+        return ResizeRequest(scaledW, scaledH, scaleX100, targetFps, posture, mirror = mirror)
     }
 
     /**

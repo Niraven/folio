@@ -35,6 +35,7 @@ from kiri_wire import (
     MediaFlags,
     PointerEvent,
     ResizeRequest,
+    StreamFeedback,
     capped_utf8,
     pair_ack_payload,
 )
@@ -50,9 +51,10 @@ log = logging.getLogger("folio.host")
 DEFAULT_PAIRED_PHONE = ""
 PAIRED_PHONE_PATH = Path.home() / ".config" / "folio" / "paired_phone"
 MAX_CONTROL_BUFFER_BYTES = 1_048_576
+UDP_BURST_SIZE_LAN_MAX = 8
 UDP_BURST_SIZE_LAN = 6
 UDP_BURST_SIZE_WAN = 3
-UDP_BURST_INTERVAL_SEC = 0.001  # 6 pkts/ms (~54 Mbps) LAN, 3 pkts/ms (~27 Mbps) WAN/loss
+UDP_BURST_INTERVAL_SEC = 0.001  # up to 8 pkts/ms clean LAN, 6 pkts/ms default LAN, 3 pkts/ms WAN/loss
 CLIPBOARD_POLL_INTERVAL_SEC = 0.75
 MAX_CAPTURE_RESTART_ATTEMPTS = 3
 CAPTURE_RESTART_BACKOFF_SEC = 0.5
@@ -444,6 +446,43 @@ class FolioLinuxHost:
                 await asyncio.to_thread(self._write_wayland_clipboard, text)
                 log.info("Synced clipboard from phone (%d bytes)", len(raw))
 
+        elif frame.type == ControlType.STREAM_FEEDBACK:
+            fb = StreamFeedback.decode(frame.payload)
+            if fb is None:
+                return
+            now = time.monotonic()
+            if fb.loss_permille >= 20 or fb.rtt_ms >= 35:
+                if self._udp_burst_size != UDP_BURST_SIZE_WAN:
+                    self._udp_burst_size = UDP_BURST_SIZE_WAN
+                    log.info(
+                        "STREAM_FEEDBACK (rtt=%dms loss=%.1f%%): stepping UDP pacing down to %d pkts/ms",
+                        fb.rtt_ms,
+                        fb.loss_permille / 10.0,
+                        self._udp_burst_size,
+                    )
+                if (
+                    fb.loss_permille >= 40
+                    and self._target_bitrate_kbps > CONSTRAINED_BITRATE_KBPS
+                    and self._last_resize_req is not None
+                    and now - self._last_bitrate_step_at >= BITRATE_STEP_COOLDOWN_SEC
+                ):
+                    self._target_bitrate_kbps = CONSTRAINED_BITRATE_KBPS
+                    self._last_bitrate_step_at = now
+                    log.info(
+                        "STREAM_FEEDBACK (loss=%.1f%%): stepping bitrate down to %d kbps",
+                        fb.loss_permille / 10.0,
+                        self._target_bitrate_kbps,
+                    )
+                    await self._configure_capture(self._last_resize_req, self._current_layout_rev)
+            elif fb.loss_permille == 0 and 0 < fb.rtt_ms <= 15:
+                if self._udp_burst_size < UDP_BURST_SIZE_LAN_MAX:
+                    self._udp_burst_size = UDP_BURST_SIZE_LAN_MAX
+                    log.info(
+                        "STREAM_FEEDBACK (clean LAN rtt=%dms): raising UDP pacing to %d pkts/ms",
+                        fb.rtt_ms,
+                        self._udp_burst_size,
+                    )
+
         elif frame.type == ControlType.AGENT_STOP:
             self.injector.release_all()
             self._send_control(
@@ -477,7 +516,7 @@ class FolioLinuxHost:
         factor = min(1.0, req.width_px / mon_w, req.height_px / mon_h)
         cap_w = max(2, int(mon_w * factor) // 2 * 2)
         cap_h = max(2, int(mon_h * factor) // 2 * 2)
-        fps = max(30, min(60, req.fps or 60))
+        fps = max(30, min(120, req.fps or 60))
 
         await self.pipeline.start(
             monitor=mon_name,

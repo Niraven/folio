@@ -19,6 +19,7 @@ internal class LowLatencyVideoDecoder(
     private val surface: Surface,
     private val viewport: VideoSize,
     private val targetRev: Int,
+    private val targetFps: Int = 60,
     private val onRendered: (Int, VideoSize?) -> Unit,
     private val onFailure: () -> Unit,
     private val onRequestIdr: (() -> Unit)? = null
@@ -30,7 +31,8 @@ internal class LowLatencyVideoDecoder(
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
+            val fps = targetFps.coerceIn(30, 120).toFloat()
+            runCatching { surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
         }
     }
 

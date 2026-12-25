@@ -33,6 +33,7 @@ public enum ControlType: UInt8, Sendable {
     case agentStop = 0x42
     case agentStopAck = 0x43
     case clipboardSync = 0x50
+    case streamFeedback = 0x51
     case systemAudioEnable = 0x70
 }
 
@@ -204,6 +205,43 @@ public struct PointerEvent: Sendable, Equatable {
     }
 }
 
+public struct StreamFeedback: Sendable, Equatable {
+    public var rttMs: UInt16
+    public var lossPermille: UInt16
+    public var fps: UInt16
+    public var jitterMs: UInt16
+    public var rxKbps: UInt32
+
+    public init(rttMs: UInt16, lossPermille: UInt16, fps: UInt16, jitterMs: UInt16, rxKbps: UInt32) {
+        self.rttMs = rttMs
+        self.lossPermille = lossPermille
+        self.fps = fps
+        self.jitterMs = jitterMs
+        self.rxKbps = rxKbps
+    }
+
+    public func encode() -> Data {
+        var d = Data(capacity: 12)
+        d.appendBigEndian(rttMs)
+        d.appendBigEndian(lossPermille)
+        d.appendBigEndian(fps)
+        d.appendBigEndian(jitterMs)
+        d.appendBigEndian(rxKbps)
+        return d
+    }
+
+    public static func decode(_ data: Data) -> StreamFeedback? {
+        guard data.count >= 12 else { return nil }
+        return StreamFeedback(
+            rttMs: data.readBigEndianUInt16(at: 0),
+            lossPermille: data.readBigEndianUInt16(at: 2),
+            fps: data.readBigEndianUInt16(at: 4),
+            jitterMs: data.readBigEndianUInt16(at: 6),
+            rxKbps: data.readBigEndianUInt32(at: 8)
+        )
+    }
+}
+
 public struct MediaPacket: Sendable, Equatable {
     public var kind: MediaKind
     public var flags: MediaFlags
@@ -285,9 +323,12 @@ public struct MediaPacket: Sendable, Equatable {
     }
 }
 
-/// Fast single-packet-loss XOR Forward Error Correction (FEC) slicer & reassembler.
-/// Recovers any 1 dropped UDP datagram per video frame with 0ms retransmission delay.
+/// Fast single & striped multi-parity XOR Forward Error Correction (FEC) slicer & reassembler.
+/// Recovers 1 dropped UDP datagram per small frame or 1 per 8-slice stripe on large frames with 0ms retransmission delay.
 public enum KiriFec {
+    public static let stripeSize = 8
+    public static let stripeThreshold = 12
+
     public static func sliceFrame(
         frameData: Data,
         flags: MediaFlags,
@@ -301,18 +342,78 @@ public enum KiriFec {
         guard (1...KiriWire.maxUdpSlicePayload).contains(mtu),
               frameData.count <= mtu * Int(UInt16.max) else { return [] }
         let total = max(1, (frameData.count + mtu - 1) / mtu)
-        var packets: [MediaPacket] = []
-        packets.reserveCapacity(total + (includeParity ? 1 : 0))
+        let maxSliceLen = min(mtu, frameData.count)
+        let doParity = includeParity && total >= 2
 
-        var parity = [UInt8](repeating: 0, count: min(mtu, frameData.count))
-        var maxSliceLen = 0
+        if doParity && total > stripeThreshold {
+            var stripes: [(Int, Int)] = []
+            var gStart = 0
+            while gStart < total {
+                let rem = total - gStart
+                if rem <= stripeSize + 1 {
+                    stripes.append((gStart, rem))
+                    break
+                }
+                stripes.append((gStart, stripeSize))
+                gStart += stripeSize
+            }
+            guard total + stripes.count <= Int(UInt16.max) else { return [] }
+
+            var packets: [MediaPacket] = []
+            packets.reserveCapacity(total + stripes.count)
+
+            for (g, (groupStart, groupCount)) in stripes.enumerated() {
+                var parity = [UInt8](repeating: 0, count: maxSliceLen)
+                for i in groupStart..<(groupStart + groupCount) {
+                    let start = i * mtu
+                    let end = min(start + mtu, frameData.count)
+                    let chunk = Data(frameData[(frameData.startIndex + start)..<(frameData.startIndex + end)])
+                    chunk.withUnsafeBytes { raw in
+                        let ptr = raw.bindMemory(to: UInt8.self)
+                        for j in 0..<ptr.count {
+                            parity[j] ^= ptr[j]
+                        }
+                    }
+                    packets.append(MediaPacket(
+                        kind: .videoSlice,
+                        flags: flags,
+                        layoutRev: layoutRev,
+                        frameSeq: frameSeq,
+                        sliceIdx: UInt16(i),
+                        sliceCount: UInt16(total),
+                        timestampUs: timestampUs,
+                        payload: chunk
+                    ))
+                }
+                var parityPayload = Data(capacity: 8 + maxSliceLen)
+                parityPayload.appendBigEndian(UInt32(frameData.count))
+                parityPayload.appendBigEndian(UInt16(groupStart))
+                parityPayload.appendBigEndian(UInt16(groupCount))
+                parityPayload.append(contentsOf: parity)
+                packets.append(MediaPacket(
+                    kind: .videoFecParity,
+                    flags: flags,
+                    layoutRev: layoutRev,
+                    frameSeq: frameSeq,
+                    sliceIdx: UInt16(total + 1 + g),
+                    sliceCount: UInt16(total),
+                    timestampUs: timestampUs,
+                    payload: parityPayload
+                ))
+            }
+            return packets
+        }
+
+        var packets: [MediaPacket] = []
+        packets.reserveCapacity(total + (doParity ? 1 : 0))
+
+        var parity = [UInt8](repeating: 0, count: maxSliceLen)
 
         for i in 0..<total {
             let start = i * mtu
             let end = min(start + mtu, frameData.count)
             let chunk = Data(frameData[(frameData.startIndex + start)..<(frameData.startIndex + end)])
-            if chunk.count > maxSliceLen { maxSliceLen = chunk.count }
-            if includeParity {
+            if doParity {
                 chunk.withUnsafeBytes { raw in
                     let ptr = raw.bindMemory(to: UInt8.self)
                     for j in 0..<ptr.count {
@@ -332,11 +433,11 @@ public enum KiriFec {
             ))
         }
 
-        if includeParity && total >= 2 {
+        if doParity {
             // Prefix parity payload with original frame byte length (4B BE) so exact length of recovered last slice is preserved
             var parityPayload = Data(capacity: 4 + maxSliceLen)
             parityPayload.appendBigEndian(UInt32(frameData.count))
-            parityPayload.append(contentsOf: parity.prefix(maxSliceLen))
+            parityPayload.append(contentsOf: parity)
             packets.append(MediaPacket(
                 kind: .videoFecParity,
                 flags: flags,

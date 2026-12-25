@@ -32,7 +32,8 @@ internal class SurfaceTouchController(
     },
     private val isZoomed: () -> Boolean = { false },
     private val onViewportGesture: ((scaleFactor: Float, focusX: Float, focusY: Float, panDx: Float, panDy: Float) -> Unit)? = null,
-    private val density: Float = 1f
+    private val density: Float = 1f,
+    private val onLocalCursorMove: ((nx: Float, ny: Float) -> Unit)? = null
 ) {
     private val d = density.coerceAtLeast(1f)
     private val directSlop = 8f * d
@@ -378,9 +379,18 @@ internal class SurfaceTouchController(
         }
 
     private fun emit(event: PointerEvent) {
-        if (event.kind != PointerKind.MOVE_RELATIVE && event.xNorm >= 0f && event.yNorm >= 0f) {
+        if (event.kind == PointerKind.MOVE_RELATIVE) {
+            val w = lastW.coerceAtLeast(1f)
+            val h = lastH.coerceAtLeast(1f)
+            cursorX = (cursorX + event.dx / w).coerceIn(0f, 1f)
+            cursorY = (cursorY + event.dy / h).coerceIn(0f, 1f)
+            onLocalCursorMove?.invoke(cursorX, cursorY)
+        } else if (event.xNorm >= 0f && event.yNorm >= 0f) {
             cursorX = event.xNorm.coerceIn(0f, 1f)
             cursorY = event.yNorm.coerceIn(0f, 1f)
+            if (event.kind == PointerKind.MOVE_ABSOLUTE) {
+                onLocalCursorMove?.invoke(cursorX, cursorY)
+            }
         }
         sink(event)
     }
