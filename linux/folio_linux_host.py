@@ -50,11 +50,19 @@ log = logging.getLogger("folio.host")
 DEFAULT_PAIRED_PHONE = ""
 PAIRED_PHONE_PATH = Path.home() / ".config" / "folio" / "paired_phone"
 MAX_CONTROL_BUFFER_BYTES = 1_048_576
-UDP_BURST_SIZE = 8
-UDP_BURST_INTERVAL_SEC = 0.001  # 8 packets / ms (~72 Mbps peak, prevents Wi-Fi AP IDR drops)
+UDP_BURST_SIZE_LAN = 6
+UDP_BURST_SIZE_WAN = 3
+UDP_BURST_INTERVAL_SEC = 0.001  # 6 pkts/ms (~54 Mbps) LAN, 3 pkts/ms (~27 Mbps) WAN/loss
 CLIPBOARD_POLL_INTERVAL_SEC = 0.75
 MAX_CAPTURE_RESTART_ATTEMPTS = 3
 CAPTURE_RESTART_BACKOFF_SEC = 0.5
+MIN_IDR_INTERVAL_SEC = 0.30
+DEFAULT_BITRATE_KBPS = 10_000
+CONSTRAINED_BITRATE_KBPS = 6_000
+LOSS_WINDOW_SEC = 6.0
+LOSS_BURST_THRESHOLD = 3
+BITRATE_STEP_COOLDOWN_SEC = 12.0
+PACING_RECOVERY_SEC = 20.0
 
 
 def load_paired_phone_ip() -> str:
@@ -141,6 +149,11 @@ class FolioLinuxHost:
         self._last_clipboard_from_phone: Optional[str] = None
 
         self._send_lock = asyncio.Lock()
+        self._udp_burst_size: int = UDP_BURST_SIZE_LAN
+        self._target_bitrate_kbps: int = DEFAULT_BITRATE_KBPS
+        self._last_idr_sent_at: float = 0.0
+        self._idr_request_times: list[float] = []
+        self._last_bitrate_step_at: float = 0.0
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -282,6 +295,11 @@ class FolioLinuxHost:
         self._last_resize_req = None
         self._capture_restart_attempts = 0
         self._generation += 1
+        self._udp_burst_size = UDP_BURST_SIZE_LAN
+        self._target_bitrate_kbps = DEFAULT_BITRATE_KBPS
+        self._last_idr_sent_at = 0.0
+        self._idr_request_times.clear()
+        self._last_bitrate_step_at = 0.0
         self.injector.release_all()
 
         writer = self._control_writer
@@ -348,6 +366,26 @@ class FolioLinuxHost:
             self.injector.release_all()
 
         elif frame.type == ControlType.REQUEST_IDR:
+            now = time.monotonic()
+            self._idr_request_times = [t for t in self._idr_request_times if now - t <= LOSS_WINDOW_SEC]
+            self._idr_request_times.append(now)
+            if len(self._idr_request_times) >= LOSS_BURST_THRESHOLD:
+                if self._udp_burst_size != UDP_BURST_SIZE_WAN:
+                    self._udp_burst_size = UDP_BURST_SIZE_WAN
+                    log.info("WAN/loss burst detected; stepping UDP pacing down to %d pkts/ms", self._udp_burst_size)
+                if (
+                    self._target_bitrate_kbps > CONSTRAINED_BITRATE_KBPS
+                    and self._last_resize_req is not None
+                    and now - self._last_bitrate_step_at >= BITRATE_STEP_COOLDOWN_SEC
+                ):
+                    self._target_bitrate_kbps = CONSTRAINED_BITRATE_KBPS
+                    self._last_bitrate_step_at = now
+                    log.info("Stepping encoder bitrate down to %d kbps for smooth WAN recovery", self._target_bitrate_kbps)
+                    await self._configure_capture(self._last_resize_req, self._current_layout_rev)
+                    return
+            if now - self._last_idr_sent_at < MIN_IDR_INTERVAL_SEC:
+                return
+            self._last_idr_sent_at = now
             log.info("REQUEST_IDR rev=%d", self._current_layout_rev)
             self._needs_keyframe = True
             await self.pipeline.request_immediate_keyframe()
@@ -448,6 +486,7 @@ class FolioLinuxHost:
             fps=fps,
             layout_rev=layout_rev,
             generation=gen,
+            bitrate_kbps=self._target_bitrate_kbps,
         )
         if self._generation == gen:
             self._capture_active = True
@@ -516,9 +555,18 @@ class FolioLinuxHost:
         if not packets:
             return
 
+        if (
+            self._udp_burst_size < UDP_BURST_SIZE_LAN
+            and self._last_idr_sent_at > 0.0
+            and time.monotonic() - self._last_idr_sent_at >= PACING_RECOVERY_SEC
+        ):
+            self._udp_burst_size = UDP_BURST_SIZE_LAN
+            log.info("Clean link sustained; restoring UDP pacing to %d pkts/ms", self._udp_burst_size)
+
         peer = self._udp_peer
+        burst_size = self._udp_burst_size
         async with self._send_lock:
-            for start in range(0, len(packets), UDP_BURST_SIZE):
+            for start in range(0, len(packets), burst_size):
                 if (
                     not self._control_ready
                     or not self._udp_ready
@@ -526,9 +574,9 @@ class FolioLinuxHost:
                     or unit.generation != self._generation
                 ):
                     return
-                for pkt in packets[start : start + UDP_BURST_SIZE]:
+                for pkt in packets[start : start + burst_size]:
                     transport.sendto(pkt.encode(), peer)
-                if start + UDP_BURST_SIZE < len(packets):
+                if start + burst_size < len(packets):
                     await asyncio.sleep(UDP_BURST_INTERVAL_SEC)
             if self._needs_keyframe and unit.is_keyframe:
                 log.info(

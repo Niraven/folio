@@ -44,7 +44,12 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     private var displayID = kCGNullDirectDisplay
     private var isMirror = false
     private let useHEVC = true
-    private var bitrateBps = 28_000_000
+    private var bitrateBps = 16_000_000
+    private var lastLossEventUs: UInt64 = 0
+    private var lastBitrateRampUs: UInt64 = 0
+    private var recentLossTimestampsUs: [UInt64] = []
+    private static let minBitrateBps = 5_000_000
+    private static let maxBitrateBps = 20_000_000
     private var loggedEncode = false
     private var loggedDimensionMismatch = false
     private var watchdogTimer: DispatchSourceTimer?
@@ -211,10 +216,48 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
 
     public func updateBitrate(_ bps: Int) {
         queue.async {
-            self.bitrateBps = max(1_500_000, min(60_000_000, bps))
-            if let session = self.session {
-                VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: self.bitrateBps))
+            self.applyBitrateLocked(bps)
+        }
+    }
+
+    /// AIMD congestion reaction called when the phone requests repeated IDRs (packet loss).
+    public func notifyPacketLoss() {
+        queue.async {
+            let now = Self.monotonicMicros()
+            self.lastLossEventUs = now
+            self.lastBitrateRampUs = now
+            self.recentLossTimestampsUs.removeAll { now &- $0 > 5_000_000 }
+            self.recentLossTimestampsUs.append(now)
+            if self.recentLossTimestampsUs.count >= 2 {
+                let reduced = max(Self.minBitrateBps, Int(Double(self.bitrateBps) * 0.72))
+                if reduced < self.bitrateBps {
+                    self.applyBitrateLocked(reduced)
+                    hostLog("[KiriHost] AIMD step down bitrate=\(reduced / 1_000_000)Mbps")
+                }
+                self.recentLossTimestampsUs.removeAll()
             }
+        }
+    }
+
+    private func applyBitrateLocked(_ bps: Int) {
+        self.bitrateBps = max(1_500_000, min(60_000_000, bps))
+        guard let session = self.session else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: self.bitrateBps))
+        // Cap short-term IDR burst to 1.35x average bitrate so WAN links never see 250 KB keyframe spikes.
+        let peakBytesPerSec = max(250_000, Int(Double(self.bitrateBps) / 8.0 * 1.35))
+        let limits: [NSNumber] = [NSNumber(value: peakBytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
+    private func maybeRampBitrateLocked() {
+        guard bitrateBps < Self.maxBitrateBps else { return }
+        let now = Self.monotonicMicros()
+        guard now &- lastLossEventUs >= 8_000_000, now &- lastBitrateRampUs >= 8_000_000 else { return }
+        lastBitrateRampUs = now
+        let next = min(Self.maxBitrateBps, bitrateBps + 1_500_000)
+        if next > bitrateBps {
+            applyBitrateLocked(next)
+            hostLog("[KiriHost] AIMD step up bitrate=\(next / 1_000_000)Mbps")
         }
     }
 
@@ -246,9 +289,12 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
 
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanFalse)
+        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        let peakBytesPerSec = max(250_000, Int(Double(bitrateBps) / 8.0 * 1.35))
+        let limits: [NSNumber] = [NSNumber(value: peakBytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
         if useHEVC {
             VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -391,6 +437,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         guard inFlight == seq else { return }
         if success {
             inFlight = nil
+            maybeRampBitrateLocked()
             submitLatest()
         } else {
             // A failed frame can invalidate subsequent deltas. Retry the newest

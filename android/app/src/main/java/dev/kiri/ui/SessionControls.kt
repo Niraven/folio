@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import dev.kiri.audio.MicRoute
 import dev.kiri.session.HostCapabilities
 import dev.kiri.session.SavedHost
+import dev.kiri.session.StreamQualityMode
 import dev.kiri.session.StreamStats
 import dev.kiri.video.VideoSize
 import kotlinx.coroutines.Job
@@ -97,6 +98,8 @@ fun SessionControls(
     audioPlaying: Boolean,
     onAudio: () -> Unit,
     onToggleMirror: () -> Unit,
+    streamQualityMode: StreamQualityMode = StreamQualityMode.AUTO,
+    onToggleStreamQuality: () -> Unit = {},
     onToggleFill: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleInputMode: () -> Unit,
@@ -406,6 +409,11 @@ fun SessionControls(
                         if (hostCaps.supportsVirtualDisplay) {
                             CheckRow("Mirror display", checked = mirror, action = onToggleMirror)
                         }
+                        CheckRow(
+                            "Stream: ${streamQualityMode.label}",
+                            checked = streamQualityMode != StreamQualityMode.AUTO,
+                            action = onToggleStreamQuality
+                        )
 
                         // Switch Machine & Add Machine Section
                         @Composable

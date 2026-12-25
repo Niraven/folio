@@ -102,6 +102,8 @@ import dev.kiri.session.KiriSessionService
 import dev.kiri.session.ReconnectWindow
 import dev.kiri.session.SavedHost
 import dev.kiri.session.SessionTelemetry
+import dev.kiri.session.StreamAdaptation
+import dev.kiri.session.StreamQualityMode
 import dev.kiri.session.StreamStats
 import dev.kiri.session.pairingRetryHost
 import dev.kiri.session.phoneTailscaleHint
@@ -158,6 +160,7 @@ class MainActivity : ComponentActivity() {
     private var scanning by mutableStateOf(false)
     private var addMachineOpen by mutableStateOf(false)
     private var addMachineScanning by mutableStateOf(false)
+    private var streamQualityMode by mutableStateOf(StreamQualityMode.AUTO)
     /** Only an explicit Connect or an already active session can arm retries. */
     private var activeHost by mutableStateOf<String?>(null)
     /** Bumped by every user action that has to invalidate a retry already sitting in the ladder. */
@@ -703,6 +706,7 @@ class MainActivity : ComponentActivity() {
         userDisconnected = savedInstanceState?.getBoolean("user_disconnected", false) ?: false
         savedHosts = hostRegistry.loadHosts()
         hostDraft = hostRegistry.activeHostIp(BuildConfig.MAC_IP)
+        streamQualityMode = StreamQualityMode.fromId(pairingPrefs.getString("stream_quality_mode", null))
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
         startForegroundService(intent)
@@ -811,6 +815,13 @@ class MainActivity : ComponentActivity() {
                                 sendMacShortcut(DeckKeycode.TAB, DeckModifier.CMD)
                             }
                         },
+                        onToggleStreamQuality = {
+                            val next = streamQualityMode.next()
+                            streamQualityMode = next
+                            pairingPrefs.edit().putString("stream_quality_mode", next.id).apply()
+                            showClipboardToast("Stream quality: ${next.label}")
+                        },
+                        streamQualityMode = streamQualityMode,
                         onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
                         onPasteToMac = ::pastePhoneToMac,
                         onCopyFromMac = ::copyFromMac
@@ -908,6 +919,8 @@ private fun FolioRootScreen(
     onRelease: () -> Unit,
     onSpotlight: () -> Unit,
     onAppSwitch: () -> Unit,
+    streamQualityMode: StreamQualityMode,
+    onToggleStreamQuality: () -> Unit,
     onEsc: () -> Unit,
     onPasteToMac: () -> Unit,
     onCopyFromMac: () -> Unit
@@ -967,11 +980,23 @@ private fun FolioRootScreen(
     var axBannerDismissed by remember(telemetry.connected, telemetry.macAccessibilityMissing) { mutableStateOf(false) }
 
     LaunchedEffect(inbound) { inbound?.let(switcher::onControlFrame) }
-    LaunchedEffect(viewport, posture, scale, mirror) {
+    LaunchedEffect(viewport, posture, scale, mirror, streamQualityMode, telemetry.wanRttBucket, telemetry.wanConstrained) {
         if (viewport.width >= 64 && viewport.height >= 64) {
             // IME and fold animations report intermediate sizes on every frame.
             delay(180L)
-            onViewport(ResizeRequest(viewport.width and -2, viewport.height and -2, scale, 60, posture, mirror = mirror))
+            val effectiveRtt = if (telemetry.wanRttBucket) StreamAdaptation.WAN_RTT_THRESHOLD_MS + 10f else 0f
+            onViewport(
+                StreamAdaptation.effectiveResizeRequest(
+                    viewportWidth = viewport.width,
+                    viewportHeight = viewport.height,
+                    scaleX100 = scale,
+                    posture = posture,
+                    mirror = mirror,
+                    mode = streamQualityMode,
+                    rttMs = effectiveRtt,
+                    wanConstrained = telemetry.wanConstrained
+                )
+            )
         }
     }
 
@@ -1090,7 +1115,7 @@ private fun FolioRootScreen(
                         }
                     }
                     AnimatedVisibility(
-                        visible = showWaiting && !ready,
+                        visible = showWaiting && !ready && telemetry.renderedFrames == 0L,
                         enter = fadeIn(tween(160, easing = KiriTheme.motion.enter)),
                         exit = fadeOut(tween(160, easing = KiriTheme.motion.exit))
                     ) {
@@ -1100,6 +1125,39 @@ private fun FolioRootScreen(
                             streamStatsFlow = streamStatsFlow,
                             onRetry = onRetry
                         )
+                    }
+                    AnimatedVisibility(
+                        visible = telemetry.videoStalled && telemetry.renderedFrames > 0L,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 14.dp),
+                        enter = fadeIn(tween(140, easing = KiriTheme.motion.enter)),
+                        exit = fadeOut(tween(140, easing = KiriTheme.motion.exit))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(KiriTheme.shapes.capsule)
+                                .background(Color(0xFF0A0D14).copy(alpha = 0.90f))
+                                .border(1.dp, colors.arm.copy(alpha = 0.45f), KiriTheme.shapes.capsule)
+                                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.arm)
+                            )
+                            Text(
+                                "Recovering video…",
+                                style = KiriTheme.type.body,
+                                color = colors.ink
+                            )
+                            TextButton(onClick = onRetry) {
+                                Text("Retry", color = colors.cobalt)
+                            }
+                        }
                     }
                     if (!keyboardOpen) {
                         SessionControls(
@@ -1124,6 +1182,8 @@ private fun FolioRootScreen(
                             audioPlaying = telemetry.audioPlaying,
                             onAudio = onAudio,
                             onToggleMirror = { mirror = !mirror },
+                            streamQualityMode = streamQualityMode,
+                            onToggleStreamQuality = onToggleStreamQuality,
                             onToggleFill = {
                                 zoom = if (zoom.isZoomed) {
                                     ViewportTransform.Identity

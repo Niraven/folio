@@ -30,6 +30,8 @@ public final class TransportServer: @unchecked Sendable {
     private var audioSeq: UInt32 = 0
     private let audioAdmission = NSLock()
     private var audioPending = 0
+    private var udpBurstSize = 8
+    private var lastPacingDropUs: UInt64 = 0
     var onSystemAudioEnable: (@Sendable (Bool, UInt64) -> Void)?
 
     public var onClientConnected: (@Sendable () -> Void)?
@@ -160,8 +162,18 @@ public final class TransportServer: @unchecked Sendable {
         }
     }
 
-    // Twelve datagrams per millisecond (~110 Mbps payload) leaves headroom for
-    // the 28 Mbps encoder and clears IDRs in half the time. Wait for all completions before admitting another burst.
+    /// Step down UDP burst pacing during WAN/loss bursts so router queues never drop IDR tail slices.
+    func notePacketLoss() {
+        queue.async {
+            self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
+            if self.udpBurstSize != 4 {
+                self.udpBurstSize = 4
+                hostLog("[KiriHost] Adaptive UDP pacing stepped down to 4 pkts/ms")
+            }
+        }
+    }
+
+    // Adaptive UDP burst pacing: 8 pkts/ms (~72 Mbps) on clean LAN, 4 pkts/ms (~36 Mbps) during WAN loss.
     private final class Burst: @unchecked Sendable {
         var remaining = 0
         var failed = false
@@ -173,7 +185,11 @@ public final class TransportServer: @unchecked Sendable {
             completion(true)
             return
         }
-        let end = min(start + 12, packets.count)
+        if start == 0, udpBurstSize < 8,
+           CaptureEncodePipeline.monotonicMicros() &- lastPacingDropUs >= 10_000_000 {
+            udpBurstSize = 8
+        }
+        let end = min(start + udpBurstSize, packets.count)
         let burst = Burst()
         burst.remaining = end - start
         for packet in packets[start..<end] {

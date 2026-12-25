@@ -85,7 +85,9 @@ data class SessionTelemetry(
     val macAccessibilityMissing: Boolean = false,
     val skydiveArming: Boolean = false,
     val hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS,
-    val pongReceived: Boolean = false
+    val pongReceived: Boolean = false,
+    val wanRttBucket: Boolean = false,
+    val wanConstrained: Boolean = false
 )
 
 /** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
@@ -982,8 +984,21 @@ class KiriSessionService : Service() {
             it.copy(rttMs = smoothed.coerceAtLeast(0.1f))
         }
         val current = _telemetry.value
-        if (!current.pongReceived || current.macAccessibilityMissing != axMissing) {
-            _telemetry.update { it.copy(pongReceived = true, macAccessibilityMissing = axMissing) }
+        val smoothedRtt = _streamStats.value.rttMs
+        // Hysteresis prevents resolution oscillation around 30ms RTT: enter WAN at >32ms, exit at <22ms.
+        val nextWanRtt = when {
+            smoothedRtt > 32f -> true
+            smoothedRtt > 0f && smoothedRtt < 22f -> false
+            else -> current.wanRttBucket
+        }
+        if (!current.pongReceived || current.macAccessibilityMissing != axMissing || current.wanRttBucket != nextWanRtt) {
+            _telemetry.update {
+                it.copy(
+                    pongReceived = true,
+                    macAccessibilityMissing = axMissing,
+                    wanRttBucket = nextWanRtt
+                )
+            }
         }
     }
 
@@ -1003,6 +1018,8 @@ class KiriSessionService : Service() {
         val dp = DatagramPacket(buf, buf.size)
         var lastLost = 0
         var lastLossIdrMs = 0L
+        val lossWindowMs = ArrayDeque<Long>()
+        var lastCleanSinceMs = System.nanoTime() / 1_000_000L
         while (scope.isActive && link === current) {
             try {
                 dp.length = buf.size
@@ -1029,12 +1046,26 @@ class KiriSessionService : Service() {
                 lastLost = assembler.lost
                 decoder?.invalidateUntilKeyframe()
                 val nowMs = System.nanoTime() / 1_000_000L
-                if (nowMs - lastLossIdrMs >= 180L) {
+                lastCleanSinceMs = nowMs
+                lossWindowMs.addLast(nowMs)
+                while (lossWindowMs.isNotEmpty() && nowMs - lossWindowMs.first() > LOSS_WINDOW_MS) {
+                    lossWindowMs.removeFirst()
+                }
+                if (lossWindowMs.size >= LOSS_BURST_THRESHOLD && !_telemetry.value.wanConstrained) {
+                    _telemetry.update { it.copy(wanConstrained = true) }
+                }
+                val cooldownMs = StreamAdaptation.lossIdrCooldownMs(_streamStats.value.rttMs)
+                if (nowMs - lastLossIdrMs >= cooldownMs) {
                     lastLossIdrMs = nowMs
                     sendControl(ControlFrame(ControlType.REQUEST_IDR, layoutRev = startup.rev))
                 }
             }
             if (frame == null) continue
+            val nowCleanMs = System.nanoTime() / 1_000_000L
+            if (_telemetry.value.wanConstrained && !_telemetry.value.wanRttBucket &&
+                nowCleanMs - lastCleanSinceMs >= CLEAN_RECOVERY_MS) {
+                _telemetry.update { it.copy(wanConstrained = false) }
+            }
             current.assembled.incrementAndGet()
             synchronized(this) {
                 if (link !== current) return
@@ -1237,5 +1268,8 @@ class KiriSessionService : Service() {
         const val HEARTBEAT_INTERVAL_MS = 200L // matches host 500ms watchdog budget
         const val FPS_IDLE_AFTER_NS = 1_500_000_000L
         const val MAX_CLIPBOARD_BYTES = 65_536
+        const val LOSS_WINDOW_MS = 5_000L
+        const val LOSS_BURST_THRESHOLD = 3
+        const val CLEAN_RECOVERY_MS = 15_000L
     }
 }

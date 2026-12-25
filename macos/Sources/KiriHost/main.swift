@@ -49,6 +49,7 @@ final class KiriHostCoordinator {
     private var clipboardTimer: DispatchSourceTimer?
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastClipboardFromPhone: String?
+    private var lastIdrRequestUs: UInt64 = 0
     // Drop unauthorized frames on the transport queue, even while the prompt occupies main.
     private nonisolated let screenAuthorized = Atomic(false)
     private nonisolated var isAuthorized: Bool { screenAuthorized.load(ordering: .acquiring) }
@@ -403,6 +404,11 @@ final class KiriHostCoordinator {
             }
 
         case .requestIdr:
+            let nowUs = CaptureEncodePipeline.monotonicMicros()
+            pipeline.notifyPacketLoss()
+            transport.notePacketLoss()
+            guard nowUs &- lastIdrRequestUs >= 250_000 else { return }
+            lastIdrRequestUs = nowUs
             hostLog("[KiriHost] REQUEST_IDR current rev=\(currentLayoutRev)")
             pipeline.requestImmediateKeyframe()
 
