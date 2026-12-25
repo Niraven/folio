@@ -28,7 +28,8 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     private var audioToken: UInt64 = 0
     private var audioUpdate: Task<Void, Never>?
     private let audioConverter = SystemAudioPCMConverter()
-    var onSystemAudio: (@Sendable (SystemAudioPCMConverter.Packet, UInt64, UInt32, UInt64) -> Void)?
+    private let audioOpusEncoder = SystemAudioOpusEncoder()
+    var onSystemAudio: (@Sendable (EncodedAudioPacket, UInt64, UInt32, UInt64) -> Void)?
     private var session: VTCompressionSession?
     private var latest: CVPixelBuffer?
     private var dirty = false
@@ -154,6 +155,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         streamConfig = nil
         audioEnabled = false
         audioConverter.reset()
+        audioOpusEncoder.reset()
         displayID = kCGNullDirectDisplay
         isMirror = false
         latest = nil
@@ -200,7 +202,10 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         queue.async {
             self.audioEnabled = enabled
             self.audioToken = token
-            if !enabled { self.audioConverter.reset() }
+            if !enabled {
+                self.audioConverter.reset()
+                self.audioOpusEncoder.reset()
+            }
             guard let stream = self.stream, let config = self.streamConfig else { return }
             let previous = self.audioUpdate
             self.audioUpdate = Task {
@@ -344,8 +349,10 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         if type == .audio {
             guard stream === self.stream, audioEnabled else { return }
             do {
-                for packet in try audioConverter.convert(sampleBuffer) {
-                    onSystemAudio?(packet, generation, layoutRev, audioToken)
+                for pcmPacket in try audioConverter.convert(sampleBuffer) {
+                    for encoded in audioOpusEncoder.encode(pcmPacket) {
+                        onSystemAudio?(encoded, generation, layoutRev, audioToken)
+                    }
                 }
             } catch { hostLog("[KiriHost] System audio conversion failed: \(error)") }
             return

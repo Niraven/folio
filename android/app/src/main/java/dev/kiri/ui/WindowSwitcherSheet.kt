@@ -3,9 +3,12 @@ package dev.kiri.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,7 +29,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
@@ -80,24 +82,35 @@ import java.util.concurrent.atomic.AtomicInteger
 // Wire model
 // ---------------------------------------------------------------------------------------------
 
-/** One macOS window as advertised by the host (`WindowController.WindowEntry`). */
+/** One host window as advertised by the host (`WindowController.WindowEntry` / `HyprWindowController`). */
 data class KiriWindowEntry(
     val windowID: Long,
     val pid: Int = 0,
     val appName: String = "",
     val bundleID: String = "",
     val title: String = "",
-    val onTargetDisplay: Boolean = false
+    val onTargetDisplay: Boolean = false,
+    val workspaceId: Int = 0,
+    val workspaceName: String = ""
 ) {
     /** Human label: the host already substitutes the app name for empty titles, keep that contract. */
     val label: String get() = title.ifBlank { appName.ifBlank { "Untitled window" } }
 }
 
+/** Live Hyprland workspace reported in `WINDOW_LIST_RESP` (empty on macOS). */
+data class KiriWorkspaceEntry(
+    val id: Int,
+    val name: String,
+    val active: Boolean = false,
+    val windows: Int = 0
+)
+
 /** Result of `WINDOW_LIST_RESP` (`WindowController.WindowSnapshot`). */
 data class KiriWindowSnapshot(
     val frontmostBundleID: String = "",
     val frontmostAppName: String = "",
-    val windows: List<KiriWindowEntry> = emptyList()
+    val windows: List<KiriWindowEntry> = emptyList(),
+    val workspaces: List<KiriWorkspaceEntry> = emptyList()
 ) {
     fun isFrontmost(entry: KiriWindowEntry): Boolean =
         frontmostBundleID.isNotEmpty() && entry.bundleID == frontmostBundleID
@@ -111,8 +124,14 @@ object KiriWindowWire {
     /** Host clamps to 24; mirror it so a hostile/oversized payload cannot blow up the sheet. */
     const val MAX_WINDOWS: Int = 24
 
+    /** Host clamps live workspaces to 12. */
+    const val MAX_WORKSPACES: Int = 12
+
     /** `windowID` is a CGWindowID (UInt32) and can exceed `Int.MAX_VALUE`. */
     const val WINDOW_ID_MASK: Long = 0xFFFF_FFFFL
+
+    /** High bit of UInt32 `windowID` in `BRING_WINDOW` triggers a Hyprland workspace jump. */
+    const val WORKSPACE_SWITCH_FLAG: Long = 0x8000_0000L
 
     const val BRING_WINDOW_PAYLOAD_SIZE: Int = 4
 
@@ -127,6 +146,13 @@ object KiriWindowWire {
             .putInt(windowID.toInt())
             .array()
         return ControlFrame(ControlType.BRING_WINDOW, layoutRev = layoutRev, seq = seq, payload = payload)
+    }
+
+    /** Encodes a Hyprland workspace jump inside `BRING_WINDOW` using [WORKSPACE_SWITCH_FLAG]. */
+    fun switchWorkspaceFrame(workspaceId: Int, seq: Int, layoutRev: Int = 0): ControlFrame {
+        require(workspaceId > 0) { "workspaceId must be positive: $workspaceId" }
+        val encodedId = WORKSPACE_SWITCH_FLAG or (workspaceId.toLong() and 0x7FFF_FFFFL)
+        return bringWindowFrame(encodedId, seq = seq, layoutRev = layoutRev)
     }
 
     /** Decodes a `BRING_WINDOW` payload back to an unsigned window id (used by tests / loopback). */
@@ -149,30 +175,58 @@ object KiriWindowWire {
     fun decodeSnapshotPayload(payload: ByteArray): KiriWindowSnapshot? {
         if (payload.isEmpty()) return null
         return try {
-            val root = JSONObject(String(payload, Charsets.UTF_8))
-            val array = root.optJSONArray("windows")
+            val root = parseJsonObject(String(payload, Charsets.UTF_8)) ?: return null
+            val array = root["windows"] as? List<*>
             val entries = ArrayList<KiriWindowEntry>(
-                minOf(array?.length() ?: 0, MAX_WINDOWS)
+                minOf(array?.size ?: 0, MAX_WINDOWS)
             )
             if (array != null) {
                 var i = 0
-                while (i < array.length() && entries.size < MAX_WINDOWS) {
-                    val obj = array.optJSONObject(i)
+                while (i < array.size && entries.size < MAX_WINDOWS) {
+                    @Suppress("UNCHECKED_CAST")
+                    val obj = array[i] as? Map<String, Any?>
                     if (obj != null) entries.add(decodeEntry(obj))
+                    i++
+                }
+            }
+            val wsArray = root["workspaces"] as? List<*>
+            val workspaces = ArrayList<KiriWorkspaceEntry>(
+                minOf(wsArray?.size ?: 0, MAX_WORKSPACES)
+            )
+            if (wsArray != null) {
+                var i = 0
+                while (i < wsArray.size && workspaces.size < MAX_WORKSPACES) {
+                    @Suppress("UNCHECKED_CAST")
+                    val obj = wsArray[i] as? Map<String, Any?>
+                    if (obj != null) {
+                        val wsId = obj.optInt("id", 0)
+                        if (wsId > 0) {
+                            val wsName = obj.optString("name", "").ifBlank { wsId.toString() }
+                            workspaces.add(
+                                KiriWorkspaceEntry(
+                                    id = wsId,
+                                    name = wsName,
+                                    active = obj.optBoolean("active", false),
+                                    windows = obj.optInt("windows", 0).coerceAtLeast(0)
+                                )
+                            )
+                        }
+                    }
                     i++
                 }
             }
             KiriWindowSnapshot(
                 frontmostBundleID = root.optString("frontmostBundleID", ""),
                 frontmostAppName = root.optString("frontmostAppName", ""),
-                windows = entries.distinctBy { it.windowID }
+                windows = entries.distinctBy { it.windowID },
+                workspaces = workspaces.distinctBy { it.id }
             )
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun decodeEntry(obj: JSONObject): KiriWindowEntry {
+    private fun decodeEntry(obj: Map<String, Any?>): KiriWindowEntry {
         val appName = obj.optString("appName", "")
         val title = obj.optString("title", "")
         return KiriWindowEntry(
@@ -181,8 +235,178 @@ object KiriWindowWire {
             appName = appName,
             bundleID = obj.optString("bundleID", ""),
             title = title.ifBlank { appName },
-            onTargetDisplay = obj.optBoolean("onTargetDisplay", false)
+            onTargetDisplay = obj.optBoolean("onTargetDisplay", false),
+            workspaceId = obj.optInt("workspaceId", 0),
+            workspaceName = obj.optString("workspaceName", "")
         )
+    }
+
+    private fun Map<String, Any?>.optString(key: String, default: String): String =
+        when (val v = this[key]) {
+            is String -> v
+            is Number, is Boolean -> v.toString()
+            else -> default
+        }
+
+    private fun Map<String, Any?>.optInt(key: String, default: Int): Int =
+        when (val v = this[key]) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull() ?: default
+            else -> default
+        }
+
+    private fun Map<String, Any?>.optLong(key: String, default: Long): Long =
+        when (val v = this[key]) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull() ?: default
+            else -> default
+        }
+
+    private fun Map<String, Any?>.optBoolean(key: String, default: Boolean): Boolean =
+        when (val v = this[key]) {
+            is Boolean -> v
+            is String -> v.toBooleanStrictOrNull() ?: default
+            else -> default
+        }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseJsonObject(src: String): Map<String, Any?>? {
+        val p = MiniJsonParser(src)
+        val value = p.parseValue() ?: return null
+        p.skipWs()
+        if (!p.atEnd()) return null
+        return value as? Map<String, Any?>
+    }
+
+    private class MiniJsonParser(private val s: String) {
+        private var pos = 0
+
+        fun atEnd(): Boolean = pos >= s.length
+
+        fun skipWs() {
+            while (pos < s.length && s[pos] <= ' ') pos++
+        }
+
+        fun parseValue(): Any? {
+            skipWs()
+            if (pos >= s.length) return null
+            return when (s[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> if (s.startsWith("true", pos)) { pos += 4; true } else null
+                'f' -> if (s.startsWith("false", pos)) { pos += 5; false } else null
+                'n' -> if (s.startsWith("null", pos)) { pos += 4; NullSentinel } else null
+                '-', in '0'..'9' -> parseNumber()
+                else -> null
+            }
+        }
+
+        private fun parseObject(): Map<String, Any?>? {
+            pos++ // '{'
+            val map = LinkedHashMap<String, Any?>()
+            skipWs()
+            if (pos < s.length && s[pos] == '}') {
+                pos++
+                return map
+            }
+            while (pos < s.length) {
+                skipWs()
+                if (pos >= s.length || s[pos] != '"') return null
+                val key = parseString() ?: return null
+                skipWs()
+                if (pos >= s.length || s[pos] != ':') return null
+                pos++
+                val v = parseValue() ?: return null
+                map[key] = if (v === NullSentinel) null else v
+                skipWs()
+                if (pos >= s.length) return null
+                when (s[pos]) {
+                    ',' -> pos++
+                    '}' -> { pos++; return map }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun parseArray(): List<Any?>? {
+            pos++ // '['
+            val list = ArrayList<Any?>()
+            skipWs()
+            if (pos < s.length && s[pos] == ']') {
+                pos++
+                return list
+            }
+            while (pos < s.length) {
+                val v = parseValue() ?: return null
+                list.add(if (v === NullSentinel) null else v)
+                skipWs()
+                if (pos >= s.length) return null
+                when (s[pos]) {
+                    ',' -> pos++
+                    ']' -> { pos++; return list }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun parseString(): String? {
+            pos++ // '"'
+            val sb = StringBuilder()
+            while (pos < s.length) {
+                val c = s[pos++]
+                when (c) {
+                    '"' -> return sb.toString()
+                    '\\' -> {
+                        if (pos >= s.length) return null
+                        when (val esc = s[pos++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > s.length) return null
+                                val code = s.substring(pos, pos + 4).toIntOrNull(16) ?: return null
+                                sb.append(code.toChar())
+                                pos += 4
+                            }
+                            else -> return null
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            return null
+        }
+
+        private fun parseNumber(): Number? {
+            val start = pos
+            if (s[pos] == '-') pos++
+            if (pos >= s.length || s[pos] !in '0'..'9') return null
+            while (pos < s.length && s[pos] in '0'..'9') pos++
+            var isFloat = false
+            if (pos < s.length && s[pos] == '.') {
+                isFloat = true
+                pos++
+                if (pos >= s.length || s[pos] !in '0'..'9') return null
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+            }
+            if (pos < s.length && (s[pos] == 'e' || s[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < s.length && (s[pos] == '+' || s[pos] == '-')) pos++
+                if (pos >= s.length || s[pos] !in '0'..'9') return null
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+            }
+            val token = s.substring(start, pos)
+            return if (isFloat) token.toDoubleOrNull() else token.toLongOrNull() ?: token.toDoubleOrNull()
+        }
+
+        private object NullSentinel
     }
 }
 
@@ -202,6 +426,8 @@ data class WindowSwitcherState(
     enum class Phase { Idle, Loading, Ready, Failed }
 
     val windows: List<KiriWindowEntry> get() = snapshot?.windows.orEmpty()
+
+    val workspaces: List<KiriWorkspaceEntry> get() = snapshot?.workspaces.orEmpty()
 
     val frontmostBundleID: String get() = snapshot?.frontmostBundleID.orEmpty()
 
@@ -270,6 +496,13 @@ class WindowSwitcherController(
 
     fun refreshPicture() {
         send(ControlFrame(ControlType.REQUEST_IDR, layoutRev = layoutRev(), seq = seqCounter.incrementAndGet()))
+    }
+
+    /** Jumps directly to a Hyprland workspace and closes the sheet cleanly. */
+    fun switchWorkspace(workspaceId: Int) {
+        if (workspaceId <= 0) return
+        send(KiriWindowWire.switchWorkspaceFrame(workspaceId, seqCounter.incrementAndGet(), layoutRev()))
+        close()
     }
 
     fun bringToFront(entry: KiriWindowEntry) = bringToFront(entry.windowID)
@@ -372,7 +605,9 @@ fun WindowSwitcherSheet(
     controller: WindowSwitcherController,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    hostLabel: String = "Mac"
+    hostLabel: String = "Mac",
+    isLinux: Boolean = false,
+    onLaunchCommand: (() -> Unit)? = null
 ) {
     if (!visible) return
     val state by controller.state.collectAsState()
@@ -417,7 +652,21 @@ fun WindowSwitcherSheet(
         },
         onDismiss = onDismiss,
         modifier = modifier,
-        hostLabel = hostLabel
+        hostLabel = hostLabel,
+        isLinux = isLinux,
+        onSwitchWorkspace = { workspace ->
+            if (selected == null) {
+                controller.switchWorkspace(workspace.id)
+                controller.refreshPicture()
+                dismiss()
+            }
+        },
+        onLaunchCommand = onLaunchCommand?.let { launch ->
+            {
+                launch()
+                dismiss()
+            }
+        }
     )
 }
 
@@ -434,27 +683,34 @@ fun WindowSwitcherSheet(
     onBringWindow: (KiriWindowEntry) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    hostLabel: String = "Mac"
+    hostLabel: String = "Mac",
+    isLinux: Boolean = false,
+    onSwitchWorkspace: (KiriWorkspaceEntry) -> Unit = {},
+    onLaunchCommand: (() -> Unit)? = null
 ) {
     if (!visible) return
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember(visible) { mutableStateOf("") }
+    val showFilter = state.windows.size > 4
+    LaunchedEffect(showFilter) {
+        if (!showFilter && query.isNotEmpty()) query = ""
+    }
 
     // A previous snapshot is only a hint until a fresh reply arrives on this opening.
     LaunchedEffect(visible) {
         onRequestWindows()
     }
 
-    val filtered = remember(state.snapshot, query) {
-        val q = query.trim().lowercase()
+    val filtered = remember(state.snapshot, query, showFilter) {
+        val q = if (showFilter) query.trim().lowercase() else ""
         if (q.isEmpty()) {
             state.windows
         } else {
             state.windows.filter { entry ->
                 entry.appName.lowercase().contains(q) ||
-                    entry.label.lowercase().contains(q) ||
-                    entry.bundleID.lowercase().contains(q)
+                    entry.title.lowercase().contains(q) ||
+                    entry.label.lowercase().contains(q)
             }
         }
     }
@@ -491,6 +747,8 @@ fun WindowSwitcherSheet(
             SheetHeader(
                 state = state,
                 hostLabel = hostLabel,
+                isLinux = isLinux,
+                onLaunchCommand = onLaunchCommand,
                 onRefresh = onRequestWindows
             )
 
@@ -511,19 +769,55 @@ fun WindowSwitcherSheet(
                 }
             }
             if (state.snapshot != null) {
-                    if (state.phase != WindowSwitcherState.Phase.Ready || state.failure != null) Spacer(Modifier.height(10.dp))
-                    if (state.phase != WindowSwitcherState.Phase.Ready) {
-                        HintRow("Last known windows — refresh to use")
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    if (state.windows.isEmpty()) {
-                        HintRow(if (state.phase == WindowSwitcherState.Phase.Ready) "No windows are open on $hostLabel" else "No windows in the last list")
-                    } else {
+                if (state.phase != WindowSwitcherState.Phase.Ready || state.failure != null) Spacer(Modifier.height(10.dp))
+                if (state.workspaces.isNotEmpty()) {
+                    WorkspaceStrip(
+                        workspaces = state.workspaces,
+                        enabled = state.phase == WindowSwitcherState.Phase.Ready && !state.isBusy,
+                        onSelect = onSwitchWorkspace
+                    )
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (state.phase != WindowSwitcherState.Phase.Ready) {
+                    HintRow("Last known windows — refresh to use")
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (state.windows.isEmpty()) {
+                    HintRow(if (state.phase == WindowSwitcherState.Phase.Ready) "No windows are open on $hostLabel" else "No windows in the last list")
+                } else {
+                    if (showFilter) {
                         OutlinedTextField(
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
-                            placeholder = { Text("Filter windows", fontSize = 13.sp) },
+                            shape = RoundedCornerShape(12.dp),
+                            placeholder = {
+                                Text(
+                                    "Filter windows…",
+                                    color = WsInkSecondary.copy(alpha = 0.7f),
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            },
+                            trailingIcon = if (query.isNotEmpty()) {
+                                {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .clickable { query = "" }
+                                            .semantics { contentDescription = "Clear filter" },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "×",
+                                            color = WsInkSecondary,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            } else null,
                             modifier = Modifier.fillMaxWidth(),
                             textStyle = LocalTextStyle.current.copy(
                                 color = WsInkPrimary,
@@ -534,7 +828,7 @@ fun WindowSwitcherSheet(
                                 focusedTextColor = WsInkPrimary,
                                 unfocusedTextColor = WsInkPrimary,
                                 cursorColor = WsAccent,
-                                focusedBorderColor = WsAccent,
+                                focusedBorderColor = WsAccent.copy(alpha = 0.75f),
                                 unfocusedBorderColor = Color(0x22F3F5F8),
                                 focusedContainerColor = WsElevated,
                                 unfocusedContainerColor = WsElevated
@@ -542,30 +836,93 @@ fun WindowSwitcherSheet(
                         )
 
                         Spacer(Modifier.height(10.dp))
+                    }
 
-                        if (filtered.isEmpty()) {
-                            HintRow("No window matches \"${query.trim()}\"")
-                        } else {
-                            LazyColumn(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 380.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                contentPadding = PaddingValues(bottom = 4.dp)
-                            ) {
-                                items(filtered, key = { it.windowID }) { entry ->
-                                    WindowRow(
-                                        entry = entry,
-                                        frontmost = state.phase == WindowSwitcherState.Phase.Ready && state.snapshot?.isFrontmost(entry) == true,
-                                        pending = state.pendingWindowID == entry.windowID,
-                                        enabled = state.canBring(entry),
-                                        showPlacement = state.phase == WindowSwitcherState.Phase.Ready,
-                                        onClick = { if (state.canBring(entry)) onBringWindow(entry) }
-                                    )
-                                }
+                    if (filtered.isEmpty()) {
+                        HintRow("No window matches \"${query.trim()}\"")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 380.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = 4.dp)
+                        ) {
+                            items(filtered, key = { it.windowID }) { entry ->
+                                WindowRow(
+                                    entry = entry,
+                                    frontmost = state.phase == WindowSwitcherState.Phase.Ready && state.snapshot?.isFrontmost(entry) == true,
+                                    pending = state.pendingWindowID == entry.windowID,
+                                    enabled = state.canBring(entry),
+                                    showPlacement = state.phase == WindowSwitcherState.Phase.Ready,
+                                    onClick = { if (state.canBring(entry)) onBringWindow(entry) }
+                                )
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceStrip(
+    workspaces: List<KiriWorkspaceEntry>,
+    enabled: Boolean,
+    onSelect: (KiriWorkspaceEntry) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (ws in workspaces) {
+            val shape = RoundedCornerShape(10.dp)
+            Row(
+                modifier = Modifier
+                    .widthIn(min = 44.dp)
+                    .heightIn(min = 36.dp)
+                    .clip(shape)
+                    .background(
+                        if (ws.active) WsAccent.copy(alpha = 0.22f) else WsElevated,
+                        shape
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = if (ws.active) WsAccent.copy(alpha = 0.80f) else Color(0x1FF3F5F8),
+                        shape = shape
+                    )
+                    .clickable(enabled = enabled) { onSelect(ws) }
+                    .semantics {
+                        contentDescription = buildString {
+                            append("Workspace ${ws.name}")
+                            if (ws.active) append(", active")
+                            if (ws.windows > 0) append(", ${ws.windows} windows")
+                        }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = ws.name,
+                    color = if (ws.active) WsInkPrimary else WsInkSecondary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = if (ws.active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1
+                )
+                if (ws.windows > 0) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(if (ws.active) WsAccent else WsInkSecondary.copy(alpha = 0.65f))
+                    )
+                }
             }
         }
     }
@@ -575,15 +932,18 @@ fun WindowSwitcherSheet(
 private fun SheetHeader(
     state: WindowSwitcherState,
     hostLabel: String,
+    isLinux: Boolean,
+    onLaunchCommand: (() -> Unit)?,
     onRefresh: () -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                "Switch Window",
+                "Switch",
                 color = WsInkPrimary,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold
@@ -609,9 +969,33 @@ private fun SheetHeader(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (onLaunchCommand != null) {
+            val launchLabel = if (isLinux) "Launcher" else "Spotlight"
+            val chipShape = RoundedCornerShape(999.dp)
+            Box(
+                modifier = Modifier
+                    .clip(chipShape)
+                    .background(WsAccent.copy(alpha = 0.16f), chipShape)
+                    .border(1.dp, WsAccent.copy(alpha = 0.45f), chipShape)
+                    .clickable(onClick = onLaunchCommand)
+                    .semantics { contentDescription = "Open $launchLabel on $hostLabel" }
+                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = launchLabel,
+                    color = WsInkPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
         TextButton(
             onClick = onRefresh,
-            enabled = state.phase != WindowSwitcherState.Phase.Loading
+            enabled = state.phase != WindowSwitcherState.Phase.Loading,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
         ) {
             Text(
                 "Refresh",
@@ -735,6 +1119,9 @@ private fun WindowRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (entry.workspaceName.isNotBlank()) {
+                    WindowChip("WS ${entry.workspaceName}", WsInkSecondary)
+                }
                 if (frontmost) {
                     WindowChip("Frontmost", WsAccent)
                 }

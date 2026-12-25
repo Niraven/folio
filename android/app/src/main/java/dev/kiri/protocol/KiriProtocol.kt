@@ -87,6 +87,7 @@ object MediaFlags {
     const val HEVC: Int = 1 shl 0
     const val KEYFRAME: Int = 1 shl 1
     const val SETTLED_STILL: Int = 1 shl 2
+    const val OPUS: Int = 1 shl 3
 }
 
 enum class FoldPosture(val code: Byte) {

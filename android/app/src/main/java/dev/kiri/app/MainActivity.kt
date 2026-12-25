@@ -1375,7 +1375,9 @@ private fun FolioRootScreen(
             visible = windowsOpen,
             controller = switcher,
             onDismiss = { windowsOpen = false },
-            hostLabel = resolvedHostName
+            hostLabel = resolvedHostName,
+            isLinux = telemetry.hostCaps.isLinux,
+            onLaunchCommand = onSpotlight
         )
     }
 }

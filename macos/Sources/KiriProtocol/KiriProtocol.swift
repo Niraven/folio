@@ -50,6 +50,7 @@ public struct MediaFlags: OptionSet, Sendable {
     public static let hevc         = MediaFlags(rawValue: 1 << 0)
     public static let keyframe     = MediaFlags(rawValue: 1 << 1)
     public static let settledStill = MediaFlags(rawValue: 1 << 2)
+    public static let opus         = MediaFlags(rawValue: 1 << 3)
 }
 
 public enum FoldPosture: UInt8, Sendable {

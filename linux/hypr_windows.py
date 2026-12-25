@@ -13,6 +13,11 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 
+# High bit of UInt32 windowID in BRING_WINDOW: instructs Hyprland to switch workspace.
+WORKSPACE_SWITCH_FLAG = 0x80000000
+MAX_WORKSPACES = 12
+
+
 @dataclass(slots=True)
 class MonitorGeometry:
     monitor_id: int
@@ -117,19 +122,56 @@ class HyprWindowController:
 
     @staticmethod
     def _address_to_u32(address: str) -> int:
-        # Deterministic non-zero 32-bit ID derived from Hyprland window address.
-        val = zlib.crc32(address.encode("utf-8")) & 0xFFFFFFFF
+        # Deterministic non-zero 31-bit ID derived from Hyprland window address.
+        # Bit 31 is reserved for WORKSPACE_SWITCH_FLAG so real windows never collide.
+        val = zlib.crc32(address.encode("utf-8")) & 0x7FFFFFFF
         return val if val != 0 else 1
 
     def list_windows(self, target_monitor_id: int = 0) -> bytes:
         clients = _run_hyprctl_json(["clients"])
         active = _run_hyprctl_json(["activewindow"])
+        raw_workspaces = _run_hyprctl_json(["workspaces"])
+        active_ws = _run_hyprctl_json(["activeworkspace"])
 
         front_class = ""
         front_addr = ""
         if isinstance(active, dict):
             front_class = str(active.get("class") or active.get("initialClass") or "")
             front_addr = str(active.get("address") or "")
+
+        active_ws_id = -1
+        if isinstance(active_ws, dict):
+            try:
+                active_ws_id = int(active_ws.get("id", -1))
+            except (TypeError, ValueError):
+                active_ws_id = -1
+
+        workspaces: List[dict] = []
+        if isinstance(raw_workspaces, list):
+            for ws in raw_workspaces:
+                if not isinstance(ws, dict):
+                    continue
+                try:
+                    ws_id = int(ws.get("id", 0))
+                except (TypeError, ValueError):
+                    continue
+                if ws_id < 1:
+                    continue
+                ws_name = str(ws.get("name") or ws_id)[:32]
+                try:
+                    win_count = max(0, int(ws.get("windows", 0)))
+                except (TypeError, ValueError):
+                    win_count = 0
+                workspaces.append(
+                    {
+                        "id": ws_id,
+                        "name": ws_name,
+                        "active": ws_id == active_ws_id,
+                        "windows": win_count,
+                    }
+                )
+            workspaces.sort(key=lambda item: item["id"])
+            workspaces = workspaces[:MAX_WORKSPACES]
 
         entries: List[Tuple[bool, bool, int, dict]] = []
         new_map: Dict[int, str] = {}
@@ -149,7 +191,7 @@ class HyprWindowController:
 
                 wid = self._address_to_u32(addr)
                 while wid in new_map and new_map[wid] != addr:
-                    wid = (wid + 1) & 0xFFFFFFFF or 1
+                    wid = ((wid + 1) & 0x7FFFFFFF) or 1
                 new_map[wid] = addr
 
                 app_class = str(c.get("class") or c.get("initialClass") or "Window")
@@ -159,6 +201,18 @@ class HyprWindowController:
                 on_target = mon_id == target_monitor_id
                 is_front = addr == front_addr
 
+                ws_obj = c.get("workspace")
+                win_ws_id = 0
+                win_ws_name = ""
+                if isinstance(ws_obj, dict):
+                    try:
+                        win_ws_id = int(ws_obj.get("id", 0))
+                    except (TypeError, ValueError):
+                        win_ws_id = 0
+                    win_ws_name = str(
+                        ws_obj.get("name") or (win_ws_id if win_ws_id > 0 else "")
+                    )[:32]
+
                 entry = {
                     "windowID": wid,
                     "pid": pid,
@@ -166,6 +220,8 @@ class HyprWindowController:
                     "bundleID": app_class[:64],
                     "title": title[:64],
                     "onTargetDisplay": on_target,
+                    "workspaceId": win_ws_id,
+                    "workspaceName": win_ws_name,
                 }
                 entries.append((is_front, on_target, wid, entry))
 
@@ -178,6 +234,7 @@ class HyprWindowController:
                 "frontmostBundleID": front_class[:64],
                 "frontmostAppName": front_class[:64],
                 "windows": wins,
+                "workspaces": workspaces,
             }
             return json.dumps(snap, separators=(",", ":")).encode("utf-8")
 
@@ -188,6 +245,22 @@ class HyprWindowController:
         return encoded
 
     def bring_window(self, window_id: int) -> bool:
+        if (window_id & WORKSPACE_SWITCH_FLAG) != 0:
+            ws_id = window_id & 0x7FFFFFFF
+            if ws_id <= 0:
+                return False
+            try:
+                proc = subprocess.run(
+                    ["hyprctl", "dispatch", "workspace", str(ws_id)],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                return proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+
         addr = self._id_to_address.get(window_id)
         if not addr:
             # Refresh once in case window list wasn't queried recently

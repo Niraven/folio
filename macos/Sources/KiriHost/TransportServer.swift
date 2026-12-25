@@ -117,7 +117,7 @@ public final class TransportServer: @unchecked Sendable {
     }
 
     /// Admission happens before dispatch, so a stalled network cannot grow the queue.
-    func sendSystemAudio(_ packet: SystemAudioPCMConverter.Packet, generation: UInt64, revision: UInt32, token: UInt64) {
+    func sendSystemAudio(_ packet: EncodedAudioPacket, generation: UInt64, revision: UInt32, token: UInt64) {
         audioAdmission.lock()
         guard audioPending < 4 else { audioAdmission.unlock(); return }
         audioPending += 1
@@ -130,9 +130,10 @@ public final class TransportServer: @unchecked Sendable {
                   self.layoutReady, self.generation == generation, self.layoutRevision == revision,
                   let udp = self.activeUdpConn else { release(); return }
             self.audioSeq &+= 1
-            let media = MediaPacket(kind: .audioDown, flags: [], layoutRev: revision,
+            let flags: MediaFlags = packet.isOpus ? [.opus] : []
+            let media = MediaPacket(kind: .audioDown, flags: flags, layoutRev: revision,
                 frameSeq: self.audioSeq, sliceIdx: 0, sliceCount: 1,
-                timestampUs: packet.timestampUs, payload: packet.pcm16LE)
+                timestampUs: packet.timestampUs, payload: packet.payload)
             udp.send(content: media.encode(), completion: .contentProcessed { _ in release() })
         }
     }

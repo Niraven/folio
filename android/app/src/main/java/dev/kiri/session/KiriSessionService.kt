@@ -19,6 +19,7 @@ import android.view.Surface
 import dev.kiri.audio.PcmFrameAccumulator
 import dev.kiri.audio.MicUplink
 import dev.kiri.audio.MicRoute
+import dev.kiri.audio.OpusAudioDecoder
 import dev.kiri.audio.PcmPlayback
 import dev.kiri.audio.openPcmPlayback
 import dev.kiri.protocol.*
@@ -379,6 +380,7 @@ class KiriSessionService : Service() {
     private var skydiveJob: Job? = null
 
     private var playback: PcmPlayback? = null
+    private var opusDecoder: OpusAudioDecoder? = null
 
     @Synchronized
     fun setSystemAudio(enabled: Boolean): Boolean {
@@ -406,6 +408,8 @@ class KiriSessionService : Service() {
 
     @Synchronized
     private fun disableSystemAudio(revision: Int = startup.rev) {
+        opusDecoder?.close()
+        opusDecoder = null
         val player = playback ?: return
         playback = null
         player.mute()
@@ -1049,7 +1053,19 @@ class KiriSessionService : Service() {
             val pkt = MediaPacket.decode(buf, dp.length) ?: continue
             if (pkt.kind == MediaKind.AUDIO_DOWN) {
                 synchronized(this) {
-                    if (link === current && acceptsSystemAudio(telemetry.value, pkt)) playback?.submit(pkt)
+                    if (link === current && acceptsSystemAudio(telemetry.value, pkt)) {
+                        val player = playback
+                        if (player != null) {
+                            if ((pkt.flags and MediaFlags.OPUS) != 0) {
+                                val dec = opusDecoder ?: OpusAudioDecoder().also { opusDecoder = it }
+                                dec.decode(pkt.payload, pkt.timestampUs) { pcmChunk, ts ->
+                                    player.submit(pcmChunk, ts)
+                                }
+                            } else {
+                                player.submit(pkt)
+                            }
+                        }
+                    }
                 }
                 continue
             }

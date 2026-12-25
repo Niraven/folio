@@ -76,4 +76,76 @@ class WindowSwitcherRecoveryTest {
         controller.bringToFront(42)
         assertEquals(1, sent.size)
     }
+
+    @Test fun decodesWorkspacesAndWindowWorkspaceMetadataTolerantly() {
+        val json = """
+            {
+              "frontmostBundleID": "ghostty",
+              "frontmostAppName": "ghostty",
+              "windows": [
+                {
+                  "windowID": 101,
+                  "pid": 2001,
+                  "appName": "ghostty",
+                  "bundleID": "ghostty",
+                  "title": "Citadel",
+                  "onTargetDisplay": true,
+                  "workspaceId": 2,
+                  "workspaceName": "2"
+                }
+              ],
+              "workspaces": [
+                { "id": 1, "name": "1", "active": false, "windows": 2 },
+                { "id": 2, "name": "2", "active": true, "windows": 1 },
+                { "id": -99, "name": "special", "active": false, "windows": 1 }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val decoded = KiriWindowWire.decodeSnapshotPayload(json)
+        assertNotNull(decoded)
+        assertEquals(1, decoded!!.windows.size)
+        assertEquals(2, decoded.windows[0].workspaceId)
+        assertEquals("2", decoded.windows[0].workspaceName)
+
+        assertEquals(2, decoded.workspaces.size)
+        assertEquals(KiriWorkspaceEntry(id = 1, name = "1", active = false, windows = 2), decoded.workspaces[0])
+        assertEquals(KiriWorkspaceEntry(id = 2, name = "2", active = true, windows = 1), decoded.workspaces[1])
+
+        // macOS snapshot without workspaces key defaults cleanly to empty list
+        val macJson = """
+            {
+              "frontmostBundleID": "com.apple.Safari",
+              "frontmostAppName": "Safari",
+              "windows": [
+                { "windowID": 55, "appName": "Safari", "title": "Docs", "onTargetDisplay": true }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val macDecoded = KiriWindowWire.decodeSnapshotPayload(macJson)
+        assertNotNull(macDecoded)
+        assertTrue(macDecoded!!.workspaces.isEmpty())
+        assertEquals(0, macDecoded.windows[0].workspaceId)
+        assertEquals("", macDecoded.windows[0].workspaceName)
+    }
+
+    @Test fun switchWorkspaceFrameEncodesHighBitAndControllerCloses() {
+        val frame = KiriWindowWire.switchWorkspaceFrame(workspaceId = 5, seq = 7, layoutRev = 3)
+        assertEquals(ControlType.BRING_WINDOW, frame.type)
+        assertEquals(7, frame.seq)
+        assertEquals(3, frame.layoutRev)
+
+        val decodedId = KiriWindowWire.decodeBringWindowPayload(frame.payload)
+        assertEquals(KiriWindowWire.WORKSPACE_SWITCH_FLAG or 5L, decodedId)
+        assertEquals(5L, decodedId!! and 0x7FFF_FFFFL)
+
+        val sent = mutableListOf<ControlFrame>()
+        val controller = WindowSwitcherController(send = { sent.add(it) }, layoutRev = { 9 })
+        controller.switchWorkspace(3)
+        assertEquals(1, sent.size)
+        assertEquals(ControlType.BRING_WINDOW, sent.single().type)
+        assertEquals(9, sent.single().layoutRev)
+        assertEquals(KiriWindowWire.WORKSPACE_SWITCH_FLAG or 3L, KiriWindowWire.decodeBringWindowPayload(sent.single().payload))
+        assertEquals(WindowSwitcherState.Phase.Idle, controller.state.value.phase)
+    }
 }

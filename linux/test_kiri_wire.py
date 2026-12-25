@@ -69,6 +69,7 @@ from uinput_injector import (
     UInputInjector,
 )
 from video_capture import EncodedAccessUnit, HevcAnnexBParser, VideoCapturePipeline
+from hypr_windows import WORKSPACE_SWITCH_FLAG, HyprWindowController
 
 
 class TestKiriWire(unittest.TestCase):
@@ -545,6 +546,92 @@ class TestKiriWire(unittest.TestCase):
         self.assertIn(ABS_X, abs_axes)
         self.assertIn(ABS_Y, abs_axes)
         self.assertEqual(inj._held_buttons, set())
+
+    def test_hypr_address_to_u32_clears_bit_31(self) -> None:
+        # Verify a wide sample of addresses (including ones whose raw CRC32 has bit 31 set)
+        # always yield non-zero 31-bit IDs that never collide with WORKSPACE_SWITCH_FLAG.
+        saw_high_crc = False
+        import zlib
+
+        for idx in range(128):
+            addr = f"0x55a8f{idx:06x}"
+            if (zlib.crc32(addr.encode("utf-8")) & WORKSPACE_SWITCH_FLAG) != 0:
+                saw_high_crc = True
+            wid = HyprWindowController._address_to_u32(addr)
+            self.assertGreater(wid, 0)
+            self.assertEqual(wid & WORKSPACE_SWITCH_FLAG, 0)
+            self.assertLessEqual(wid, 0x7FFFFFFF)
+        self.assertTrue(saw_high_crc)
+
+    def test_hypr_workspace_switch_flag_and_live_workspaces(self) -> None:
+        ctrl = HyprWindowController()
+
+        # Encoding/decoding WORKSPACE_SWITCH_FLAG for workspace 4
+        encoded_ws = WORKSPACE_SWITCH_FLAG | 4
+        self.assertNotEqual(encoded_ws & WORKSPACE_SWITCH_FLAG, 0)
+        self.assertEqual(encoded_ws & 0x7FFFFFFF, 4)
+
+        class _FakeCompleted:
+            def __init__(self, rc: int) -> None:
+                self.returncode = rc
+
+        with patch("hypr_windows.subprocess.run", return_value=_FakeCompleted(0)) as mock_run:
+            self.assertTrue(ctrl.bring_window(encoded_ws))
+            mock_run.assert_called_once()
+            args = mock_run.call_args.args[0]
+            self.assertEqual(args, ["hyprctl", "dispatch", "workspace", "4"])
+
+        # Workspace ID 0 with flag set is rejected without shelling out
+        with patch("hypr_windows.subprocess.run") as mock_run:
+            self.assertFalse(ctrl.bring_window(WORKSPACE_SWITCH_FLAG))
+            mock_run.assert_not_called()
+
+        # Live workspaces + per-window workspace metadata in list_windows snapshot
+        fake_clients = [
+            {
+                "address": "0x55a8f000001",
+                "mapped": True,
+                "hidden": False,
+                "size": [1280, 720],
+                "class": "ghostty",
+                "title": "Citadel",
+                "pid": 1234,
+                "monitor": 0,
+                "workspace": {"id": 2, "name": "2"},
+            }
+        ]
+        fake_active = {"address": "0x55a8f000001", "class": "ghostty"}
+        # Include negative/special workspace (-99) and >12 positive workspaces to test filtering & cap
+        fake_workspaces = [
+            {"id": -99, "name": "special:scratch", "windows": 1},
+            *[{"id": i, "name": str(i), "windows": i % 3} for i in range(15, 0, -1)],
+        ]
+        fake_active_ws = {"id": 2, "name": "2"}
+
+        def _fake_hyprctl(cmd: List[str], timeout: float = 1.5) -> object:
+            mapping = {
+                ("clients",): fake_clients,
+                ("activewindow",): fake_active,
+                ("workspaces",): fake_workspaces,
+                ("activeworkspace",): fake_active_ws,
+            }
+            return mapping.get(tuple(cmd))
+
+        with patch("hypr_windows._run_hyprctl_json", side_effect=_fake_hyprctl):
+            snap = json.loads(ctrl.list_windows(target_monitor_id=0).decode("utf-8"))
+
+        self.assertEqual(len(snap["windows"]), 1)
+        win = snap["windows"][0]
+        self.assertEqual(win["workspaceId"], 2)
+        self.assertEqual(win["workspaceName"], "2")
+        self.assertEqual(win["windowID"] & WORKSPACE_SWITCH_FLAG, 0)
+
+        wss = snap["workspaces"]
+        self.assertEqual(len(wss), 12)
+        self.assertEqual([w["id"] for w in wss], list(range(1, 13)))
+        self.assertTrue(wss[1]["active"])
+        self.assertFalse(wss[0]["active"])
+        self.assertEqual(wss[1]["windows"], 2)
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ class MediaFlags(IntFlag):
     HEVC = 1 << 0
     KEYFRAME = 1 << 1
     SETTLED_STILL = 1 << 2
+    OPUS = 1 << 3
 
 
 class FoldPosture(IntEnum):
