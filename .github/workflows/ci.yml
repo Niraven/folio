@@ -49,6 +49,7 @@ jobs:
       - name: Build KiriHost & run KiriProtocolTests
         working-directory: macos
         run: |
+          printf 'let pinnedPhoneIP: String? = nil\n' > Sources/KiriHost/PhoneConfig.swift
           swift --version
           swift build
           swift test
