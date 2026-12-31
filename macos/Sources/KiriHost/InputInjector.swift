@@ -118,10 +118,18 @@ public final class InputInjector: @unchecked Sendable {
     private var layoutRev: UInt32 = 0
     private var pauseCause: AgentPauseCause?
 
+    private struct SynthMod: Equatable {
+        let keyCode: CGKeyCode
+        let flag: CGEventFlags
+        let deviceMask: UInt64
+    }
+
     private var humanButtons: Set<HeldPointerButton> = []
     private var agentButtons: Set<HeldPointerButton> = []
     private var humanKeys: Set<CGKeyCode> = []
     private var agentKeys: Set<CGKeyCode> = []
+    private var synthModsByKey: [CGKeyCode: [SynthMod]] = [:]
+    private var agentSynthModsByKey: [CGKeyCode: [SynthMod]] = [:]
     private var activeFlags: CGEventFlags = []
 
     /// Invoked on the first human event that preempts the agent, outside the lock.
@@ -332,8 +340,10 @@ public final class InputInjector: @unchecked Sendable {
     private func releaseAgentHeldLocked() -> (buttons: Int, keys: Int) {
         let buttons = agentButtons
         let keys = agentKeys
+        let agentMods = agentSynthModsByKey.values.flatMap { $0 }
         agentButtons.removeAll()
         agentKeys.removeAll()
+        agentSynthModsByKey.removeAll()
         if buttons.contains(.left) {
             postMouse(type: .leftMouseUp, at: currentCursor, button: .left, flags: [])
         }
@@ -345,6 +355,7 @@ public final class InputInjector: @unchecked Sendable {
                 up.post(tap: .cgSessionEventTap)
             }
         }
+        releaseUnusedSynthModsLocked(agentMods)
         return (buttons.count, keys.count)
     }
 
@@ -356,10 +367,13 @@ public final class InputInjector: @unchecked Sendable {
         lastScrollTime = 0
         let buttons = humanButtons.union(agentButtons)
         let keys = humanKeys.union(agentKeys)
+        let allSynthMods = synthModsByKey.values.flatMap { $0 } + agentSynthModsByKey.values.flatMap { $0 }
         humanButtons.removeAll()
         agentButtons.removeAll()
         humanKeys.removeAll()
         agentKeys.removeAll()
+        synthModsByKey.removeAll()
+        agentSynthModsByKey.removeAll()
         activeFlags = []
         if buttons.contains(.left) {
             postMouse(type: .leftMouseUp, at: currentCursor, button: .left, flags: [])
@@ -372,6 +386,46 @@ public final class InputInjector: @unchecked Sendable {
                 up.post(tap: .cgSessionEventTap)
             }
         }
+        releaseUnusedSynthModsLocked(allSynthMods)
+    }
+
+    private func releaseUnusedSynthModsLocked(_ candidates: [SynthMod]) {
+        guard !candidates.isEmpty else { return }
+        let stillActive = activeSynthModsLocked()
+        let stillActiveCodes = Set(stillActive.map(\.keyCode))
+        var seen: Set<CGKeyCode> = []
+        let toRelease = candidates.reversed().filter { mod in
+            guard !stillActiveCodes.contains(mod.keyCode),
+                  !humanKeys.contains(mod.keyCode),
+                  !agentKeys.contains(mod.keyCode),
+                  seen.insert(mod.keyCode).inserted else { return false }
+            return true
+        }
+        guard !toRelease.isEmpty else { return }
+        var remainingRaw = stillActive.reduce(UInt64(0)) { $0 | $1.flag.rawValue | $1.deviceMask }
+        for mod in toRelease {
+            remainingRaw |= mod.flag.rawValue | mod.deviceMask
+        }
+        for mod in toRelease {
+            remainingRaw &= ~(mod.flag.rawValue | mod.deviceMask)
+            postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: remainingRaw))
+        }
+    }
+
+    private func activeSynthModsLocked() -> [SynthMod] {
+        var result: [SynthMod] = []
+        var seen: Set<CGKeyCode> = []
+        for mods in synthModsByKey.values {
+            for mod in mods where seen.insert(mod.keyCode).inserted {
+                result.append(mod)
+            }
+        }
+        for mods in agentSynthModsByKey.values {
+            for mod in mods where seen.insert(mod.keyCode).inserted {
+                result.append(mod)
+            }
+        }
+        return result
     }
 
     private func setButtonLocked(_ button: HeldPointerButton, down: Bool, owner: InputOwner) {
@@ -409,7 +463,9 @@ public final class InputInjector: @unchecked Sendable {
             let ny = min(maxY, max(b.minY, start.y + CGFloat(ev.dy)))
             point = CGPoint(x: nx, y: ny)
         } else if !explicit {
-            point = trackpadCursorLocked()
+            point = (ProcessInfo.processInfo.systemUptime - lastRelativeMoveTime > 0.12)
+                ? trackpadCursorLocked()
+                : currentCursor
         } else {
             let rawX = b.minX + CGFloat(max(0, min(1, ev.xNorm))) * b.width
             let rawY = b.minY + CGFloat(max(0, min(1, ev.yNorm))) * b.height
@@ -465,11 +521,13 @@ public final class InputInjector: @unchecked Sendable {
             postMouse(type: .leftMouseUp, at: point, button: .left, flags: flags, clickState: count)
         case .rightDown:
             lastLeftDown = nil
+            let count = clickState == 0 ? 1 : clickState
             setButtonLocked(.right, down: true, owner: origin)
-            postMouse(type: .rightMouseDown, at: point, button: .right, flags: flags, clickState: clickState)
+            postMouse(type: .rightMouseDown, at: point, button: .right, flags: flags, clickState: count)
         case .rightUp:
+            let count = clickState == 0 ? 1 : clickState
             setButtonLocked(.right, down: false, owner: origin)
-            postMouse(type: .rightMouseUp, at: point, button: .right, flags: flags, clickState: clickState)
+            postMouse(type: .rightMouseUp, at: point, button: .right, flags: flags, clickState: count)
         case .scroll:
             // Sub-pixel accumulated continuous scroll (trackpad feel, not chunky wheel lines)
             let now = ProcessInfo.processInfo.systemUptime
@@ -520,27 +578,57 @@ public final class InputInjector: @unchecked Sendable {
         let synthesizeModifierFlags = modifiers != 0
             && !Self.modifierKeyCodes.contains(cgKey)
             && humanKeys.isDisjoint(with: Self.modifierKeyCodes)
-        let synthMods = synthesizeModifierFlags ? Self.syntheticModifiers(for: modifiers) : []
+            && agentKeys.isDisjoint(with: Self.modifierKeyCodes)
+        let synthMods: [SynthMod]
+        var releasedSynthMods: [SynthMod] = []
 
         if isDown {
+            let wantedMods = synthesizeModifierFlags ? Self.syntheticModifiers(for: modifiers) : []
+            let alreadyActiveCodes = Set(activeSynthModsLocked().map(\.keyCode))
+            var accumRaw = activeSynthModsLocked().reduce(UInt64(0)) { $0 | $1.flag.rawValue | $1.deviceMask }
             switch origin {
-            case .human: humanKeys.insert(cgKey)
-            case .agent: agentKeys.insert(cgKey)
-            }
-            if !synthMods.isEmpty {
-                var accumRaw: UInt64 = 0
-                for mod in synthMods {
-                    accumRaw |= mod.flag.rawValue | mod.deviceMask
-                    postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: accumRaw))
+            case .human:
+                humanKeys.insert(cgKey)
+                if !wantedMods.isEmpty {
+                    var existing = synthModsByKey[cgKey] ?? []
+                    for mod in wantedMods where !existing.contains(where: { $0.keyCode == mod.keyCode }) {
+                        existing.append(mod)
+                    }
+                    synthModsByKey[cgKey] = existing
+                }
+            case .agent:
+                agentKeys.insert(cgKey)
+                if !wantedMods.isEmpty {
+                    var existing = agentSynthModsByKey[cgKey] ?? []
+                    for mod in wantedMods where !existing.contains(where: { $0.keyCode == mod.keyCode }) {
+                        existing.append(mod)
+                    }
+                    agentSynthModsByKey[cgKey] = existing
                 }
             }
+            for mod in wantedMods where !alreadyActiveCodes.contains(mod.keyCode) {
+                accumRaw |= mod.flag.rawValue | mod.deviceMask
+                postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: accumRaw))
+            }
+            synthMods = wantedMods
         } else {
             // A physical key up clears the key regardless of which owner pressed it.
             humanKeys.remove(cgKey)
             agentKeys.remove(cgKey)
+            let poppedHuman = synthModsByKey.removeValue(forKey: cgKey) ?? []
+            let poppedAgent = agentSynthModsByKey.removeValue(forKey: cgKey) ?? []
+            releasedSynthMods = poppedHuman + poppedAgent
+            synthMods = releasedSynthMods.isEmpty
+                ? (synthesizeModifierFlags ? Self.syntheticModifiers(for: modifiers) : [])
+                : releasedSynthMods
         }
-        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: cgKey, keyDown: isDown) else { return }
-        if !synthMods.isEmpty {
+        guard let ev = CGEvent(keyboardEventSource: nil, virtualKey: cgKey, keyDown: isDown) else {
+            if !isDown {
+                releaseUnusedSynthModsLocked(releasedSynthMods)
+            }
+            return
+        }
+        if !synthMods.isEmpty && modifiers != 0 {
             let devBits = synthMods.reduce(UInt64(0)) { $0 | $1.deviceMask }
             ev.flags = CGEventFlags(rawValue: flags.rawValue | devBits)
         } else {
@@ -552,12 +640,8 @@ public final class InputInjector: @unchecked Sendable {
         }
         ev.post(tap: .cgSessionEventTap)
 
-        if !isDown, !synthMods.isEmpty {
-            var remainingRaw = synthMods.reduce(UInt64(0)) { $0 | $1.flag.rawValue | $1.deviceMask }
-            for mod in synthMods.reversed() {
-                remainingRaw &= ~(mod.flag.rawValue | mod.deviceMask)
-                postFlagsChanged(virtualKey: mod.keyCode, flags: CGEventFlags(rawValue: remainingRaw))
-            }
+        if !isDown {
+            releaseUnusedSynthModsLocked(releasedSynthMods)
         }
     }
 
@@ -602,12 +686,12 @@ public final class InputInjector: @unchecked Sendable {
 
     private static let modifierKeyCodes: Set<CGKeyCode> = [54, 55, 56, 58, 59, 60, 61, 62]
 
-    private static func syntheticModifiers(for mask: UInt16) -> [(keyCode: CGKeyCode, flag: CGEventFlags, deviceMask: UInt64)] {
-        var list: [(CGKeyCode, CGEventFlags, UInt64)] = []
-        if (mask & (1 << 2)) != 0 { list.append((59, .maskControl, 0x00000001)) }
-        if (mask & (1 << 3)) != 0 { list.append((56, .maskShift, 0x00000002)) }
-        if (mask & (1 << 1)) != 0 { list.append((58, .maskAlternate, 0x00000020)) }
-        if (mask & (1 << 0)) != 0 { list.append((55, .maskCommand, 0x00000008)) }
+    private static func syntheticModifiers(for mask: UInt16) -> [SynthMod] {
+        var list: [SynthMod] = []
+        if (mask & (1 << 2)) != 0 { list.append(SynthMod(keyCode: 59, flag: .maskControl, deviceMask: 0x00000001)) }
+        if (mask & (1 << 3)) != 0 { list.append(SynthMod(keyCode: 56, flag: .maskShift, deviceMask: 0x00000002)) }
+        if (mask & (1 << 1)) != 0 { list.append(SynthMod(keyCode: 58, flag: .maskAlternate, deviceMask: 0x00000020)) }
+        if (mask & (1 << 0)) != 0 { list.append(SynthMod(keyCode: 55, flag: .maskCommand, deviceMask: 0x00000008)) }
         return list
     }
 

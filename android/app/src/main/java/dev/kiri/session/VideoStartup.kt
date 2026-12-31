@@ -18,7 +18,7 @@ internal data class VideoRequest(val rev: Int, val resize: ResizeRequest?) {
 internal class VideoStartup {
     var viewport: ResizeRequest? = null
         private set
-    var rev = 0
+    @Volatile var rev = 0
         private set
     private var connected = false
     private var resizePending = false
@@ -86,7 +86,10 @@ internal class VideoStartup {
         }
         if (nowMs < dueMs) return null
         if (attempts >= 4) {
-            exhausted = true
+            if (!exhausted) {
+                exhausted = true
+                dueMs = nowMs + 5_000L
+            }
             return null
         }
         dueMs = nowMs + (500L shl attempts)

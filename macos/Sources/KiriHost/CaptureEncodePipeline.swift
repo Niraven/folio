@@ -48,6 +48,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     private var bitrateBps = 16_000_000
     private var lastLossEventUs: UInt64 = 0
     private var lastBitrateRampUs: UInt64 = 0
+    private var lastFeedbackStepDownUs: UInt64 = 0
     private var recentLossTimestampsUs: [UInt64] = []
     private static let minBitrateBps = 5_000_000
     private static let maxBitrateBps = 20_000_000
@@ -100,6 +101,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         try queue.sync {
+            let now = Self.monotonicMicros()
             self.displayID = displayID
             self.isMirror = mirror
             self.width = width
@@ -107,6 +109,11 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
             self.fps = rate
             self.layoutRev = layoutRev
             self.generation = generation
+            self.bitrateBps = 16_000_000
+            self.recentLossTimestampsUs = []
+            self.lastLossEventUs = now
+            self.lastBitrateRampUs = now
+            self.lastFeedbackStepDownUs = 0
             self.loggedEncode = false
             self.loggedDimensionMismatch = false
             self.usedSoftwareFallback = false
@@ -151,6 +158,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
     }
 
     private func reset() {
+        let now = Self.monotonicMicros()
         stream = nil
         streamConfig = nil
         audioEnabled = false
@@ -161,6 +169,11 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         latest = nil
         dirty = false
         inFlight = nil
+        bitrateBps = 16_000_000
+        recentLossTimestampsUs = []
+        lastLossEventUs = now
+        lastBitrateRampUs = now
+        lastFeedbackStepDownUs = 0
         watchdogTimer?.cancel()
         watchdogTimer = nil
         captureTimer?.cancel()
@@ -252,12 +265,14 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
             if lossPermille >= 20 {
                 self.lastLossEventUs = now
                 self.lastBitrateRampUs = now
+                guard now &- self.lastFeedbackStepDownUs >= 4_000_000 else { return }
                 let reduced = max(Self.minBitrateBps, Int(Double(self.bitrateBps) * 0.80))
                 if reduced < self.bitrateBps {
+                    self.lastFeedbackStepDownUs = now
                     self.applyBitrateLocked(reduced)
                     hostLog("[KiriHost] Feedback AIMD step down (rtt=\(rttMs)ms loss=\(lossPermille)‰) bitrate=\(reduced / 1_000_000)Mbps")
                 }
-            } else if lossPermille == 0 && rttMs <= 15 {
+            } else if lossPermille == 0 && rttMs > 0 && rttMs <= 15 {
                 guard self.bitrateBps < Self.lanMaxBitrateBps,
                       now &- self.lastLossEventUs >= 8_000_000,
                       now &- self.lastBitrateRampUs >= 8_000_000 else { return }

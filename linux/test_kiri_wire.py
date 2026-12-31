@@ -572,14 +572,33 @@ class TestKiriWire(unittest.TestCase):
         self.assertEqual(encoded_ws & 0x7FFFFFFF, 4)
 
         class _FakeCompleted:
-            def __init__(self, rc: int) -> None:
+            def __init__(self, rc: int, stdout: str = "ok\n") -> None:
                 self.returncode = rc
+                self.stdout = stdout
 
-        with patch("hypr_windows.subprocess.run", return_value=_FakeCompleted(0)) as mock_run:
+        with patch("hypr_windows.subprocess.run", return_value=_FakeCompleted(0, "ok\n")) as mock_run:
             self.assertTrue(ctrl.bring_window(encoded_ws))
             mock_run.assert_called_once()
             args = mock_run.call_args.args[0]
             self.assertEqual(args, ["hyprctl", "dispatch", "workspace", "4"])
+
+        # Non-"ok" stdout from hyprctl dispatch must return False even with rc=0
+        with patch("hypr_windows.subprocess.run", return_value=_FakeCompleted(0, "Invalid dispatcher\n")):
+            self.assertFalse(ctrl.bring_window(encoded_ws))
+
+        # Unfocused target monitor is focused before workspace switch
+        fake_monitors = [
+            {"id": 0, "name": "eDP-1", "focused": False, "activeWorkspace": {"id": 5}},
+            {"id": 1, "name": "DP-1", "focused": True, "activeWorkspace": {"id": 2}},
+        ]
+        with (
+            patch("hypr_windows._run_hyprctl_json", return_value=fake_monitors),
+            patch("hypr_windows.subprocess.run", return_value=_FakeCompleted(0, "ok\n")) as mock_run,
+        ):
+            self.assertTrue(ctrl.bring_window(encoded_ws, target_monitor_id=0))
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(mock_run.call_args_list[0].args[0], ["hyprctl", "dispatch", "focusmonitor", "eDP-1"])
+            self.assertEqual(mock_run.call_args_list[1].args[0], ["hyprctl", "dispatch", "workspace", "4"])
 
         # Workspace ID 0 with flag set is rejected without shelling out
         with patch("hypr_windows.subprocess.run") as mock_run:
@@ -632,6 +651,222 @@ class TestKiriWire(unittest.TestCase):
         self.assertTrue(wss[1]["active"])
         self.assertFalse(wss[0]["active"])
         self.assertEqual(wss[1]["windows"], 2)
+
+        # Target monitor's activeWorkspace.id from monitors takes precedence over global activeworkspace
+        def _fake_hyprctl_with_monitors(cmd: List[str], timeout: float = 1.5) -> object:
+            mapping = {
+                ("clients",): fake_clients,
+                ("activewindow",): fake_active,
+                ("workspaces",): fake_workspaces,
+                ("monitors",): [
+                    {"id": 0, "name": "eDP-1", "focused": False, "activeWorkspace": {"id": 5}},
+                    {"id": 1, "name": "DP-1", "focused": True, "activeWorkspace": {"id": 2}},
+                ],
+                ("activeworkspace",): fake_active_ws,
+            }
+            return mapping.get(tuple(cmd))
+
+        with patch("hypr_windows._run_hyprctl_json", side_effect=_fake_hyprctl_with_monitors):
+            snap_mon0 = json.loads(ctrl.list_windows(target_monitor_id=0).decode("utf-8"))
+        wss0 = {w["id"]: w["active"] for w in snap_mon0["workspaces"]}
+        self.assertTrue(wss0[5])
+        self.assertFalse(wss0[2])
+
+    def test_stale_idr_not_replayed_after_pframes(self) -> None:
+        sc = b"\x00\x00\x00\x01"
+        vps = bytes([(32 << 1), 0x01, 0xAA])
+        sps = bytes([(33 << 1), 0x01, 0xBB])
+        pps = bytes([(34 << 1), 0x01, 0xCC])
+        idr = bytes([(19 << 1), 0x01, 0x80, 0x11, 0x22])
+        p1 = bytes([(1 << 1), 0x01, 0x80, 0x33])
+        p2 = bytes([(1 << 1), 0x01, 0x80, 0x44])
+        p3 = bytes([(1 << 1), 0x01, 0x80, 0x55])
+
+        emitted: List[EncodedAccessUnit] = []
+
+        async def _run() -> Tuple[bool, bool]:
+            async def on_au(unit: EncodedAccessUnit) -> None:
+                emitted.append(unit)
+
+            pipeline = VideoCapturePipeline(on_access_unit=on_au)
+            pipeline._running = True
+            # Feed IDR + P1 + start of P2 -> IDR finalized (P1 pushed), _frames_since_keyframe == 0
+            pipeline._parser.feed(sc + vps + sc + sps + sc + pps + sc + idr + sc + p1 + sc + p2)
+            self.assertEqual(pipeline._parser._frames_since_keyframe, 0)
+            replayed_static = await pipeline.request_immediate_keyframe()
+
+            # Feed P3 -> P2 pushed, finalizing P1 -> _frames_since_keyframe == 1
+            pipeline._parser.feed(sc + p3)
+            self.assertEqual(pipeline._parser._frames_since_keyframe, 1)
+            replayed_live = await pipeline.request_immediate_keyframe()
+            return replayed_static, replayed_live
+
+        replayed_static, replayed_live = asyncio.run(_run())
+        self.assertTrue(replayed_static)
+        self.assertFalse(replayed_live)
+        self.assertEqual(len(emitted), 1)
+
+    def test_overlapping_chords_pinch_ctrl_guard_and_keyup_error_safety(self) -> None:
+        class _FakeDev:
+            def __init__(self) -> None:
+                self.events: List[Tuple[int, int, int]] = []
+                self.fail_next = False
+
+            def emit(self, ev_type: int, code: int, value: int) -> None:
+                if self.fail_next:
+                    self.fail_next = False
+                    raise OSError("simulated uinput write failure")
+                self.events.append((ev_type, code, value))
+
+            def syn(self) -> None:
+                self.events.append((EV_SYN, 0, 0))
+
+            def close(self) -> None:
+                pass
+
+        with patch.object(UInputInjector, "_init_devices", lambda self: None):
+            inj = UInputInjector()
+        kbd = _FakeDev()
+        rel = _FakeDev()
+        abs_dev = _FakeDev()
+        inj._kbd_dev = kbd  # type: ignore[assignment]
+        inj._rel_dev = rel  # type: ignore[assignment]
+        inj._abs_dev = abs_dev  # type: ignore[assignment]
+        inj._ready = True
+
+        # Overlapping chords: Ctrl+C down, Ctrl+V down, C up -> Ctrl must stay held until V up!
+        inj.inject_key(8, MOD_CTRL, True)
+        inj.inject_key(9, MOD_CTRL, True)
+        self.assertEqual(inj._synth_mods_by_key.get(KEY_C), [KEY_LEFTCTRL])
+        self.assertEqual(inj._synth_mods_by_key.get(KEY_V), [KEY_LEFTCTRL])
+
+        inj.inject_key(8, MOD_CTRL, False)
+        self.assertIn(KEY_LEFTCTRL, inj._held_keys)
+        self.assertNotIn(KEY_C, inj._held_keys)
+
+        # Simulated OSError during key-up must NOT discard KEY_V / KEY_LEFTCTRL from _held_keys
+        kbd.fail_next = True
+        inj.inject_key(9, MOD_CTRL, False)
+        self.assertIn(KEY_V, inj._held_keys)
+        self.assertIn(KEY_LEFTCTRL, inj._held_keys)
+
+        # Retry key-up succeeds and releases both
+        inj.inject_key(9, MOD_CTRL, False)
+        self.assertEqual(inj._held_keys, set())
+
+        # PINCH must NOT release a user-held KEY_LEFTCTRL
+        inj.inject_key(59, 0, True)  # macOS kVK_Control -> KEY_LEFTCTRL
+        self.assertIn(KEY_LEFTCTRL, inj._held_keys)
+        kbd.events.clear()
+        inj.inject_pointer(PointerEvent(kind=PointerKind.PINCH, x_norm=0.5, y_norm=0.5, dx=0.0, dy=1.0))
+        ctrl_events = [v for (t, c, v) in kbd.events if t == EV_KEY and c == KEY_LEFTCTRL]
+        self.assertEqual(ctrl_events, [])
+        self.assertIn(KEY_LEFTCTRL, inj._held_keys)
+
+    def test_linux_host_async_udp_queue_and_nonblocking_resize(self) -> None:
+        from folio_linux_host import (
+            CONSTRAINED_BITRATE_KBPS,
+            DEFAULT_BITRATE_KBPS,
+            UDP_BURST_SIZE_LAN_MAX,
+            UDP_BURST_SIZE_WAN,
+            FolioLinuxHost,
+        )
+
+        class _FakeTransport:
+            def __init__(self) -> None:
+                self.sent: List[bytes] = []
+
+            def is_closing(self) -> bool:
+                return False
+
+            def sendto(self, data: bytes, _peer: Tuple[str, int]) -> None:
+                self.sent.append(data)
+
+        async def _run() -> None:
+            with patch.object(UInputInjector, "_init_devices", lambda self: None):
+                host = FolioLinuxHost(peer_ip="100.64.0.10")
+            host._control_ready = True
+            host._udp_ready = True
+            host._udp_peer = ("100.64.0.10", 7713)
+            transport = _FakeTransport()
+            host._udp_transport = transport  # type: ignore[assignment]
+            host._generation = 1
+            host._needs_keyframe = False
+
+            # Enqueue 3 P-frames while sender task is not running -> maxsize=2 drops 3rd and sets _needs_keyframe
+            for idx in range(3):
+                await host._on_access_unit(
+                    EncodedAccessUnit(
+                        annex_b=b"\x00\x00\x00\x01\x02\x01" + bytes([idx]),
+                        is_keyframe=False,
+                        is_hevc=True,
+                        layout_rev=1,
+                        generation=1,
+                        frame_seq=idx + 1,
+                        timestamp_us=1000 + idx,
+                    )
+                )
+            self.assertEqual(host._udp_queue.qsize(), 2)
+            self.assertTrue(host._needs_keyframe)
+
+            # A fresh keyframe drains stale queue and gets enqueued immediately
+            await host._on_access_unit(
+                EncodedAccessUnit(
+                    annex_b=b"\x00\x00\x00\x01\x26\x01\x80\xaa",
+                    is_keyframe=True,
+                    is_hevc=True,
+                    layout_rev=1,
+                    generation=1,
+                    frame_seq=99,
+                    timestamp_us=2000,
+                )
+            )
+            self.assertEqual(host._udp_queue.qsize(), 1)
+
+            # Start sender loop -> delivers packet with monotonic _udp_frame_seq == 1
+            sender_task = asyncio.create_task(host._udp_sender_loop())
+            await asyncio.sleep(0.02)
+            sender_task.cancel()
+            try:
+                await sender_task
+            except asyncio.CancelledError:
+                pass
+            self.assertEqual(len(transport.sent), 1)
+            pkt = MediaPacket.decode(transport.sent[0])
+            self.assertIsNotNone(pkt)
+            assert pkt is not None
+            self.assertEqual(pkt.frame_seq, 1)
+            self.assertFalse(host._needs_keyframe)
+
+            # STREAM_FEEDBACK pacing + clean-link bitrate recovery (6000 -> 10000 kbps after 25s)
+            host._last_resize_req = ResizeRequest(1920, 1200, 100, 60, FoldPosture.UNFOLDED, True)
+            scheduled: List[int] = []
+            host._schedule_capture = lambda _req, _rev: scheduled.append(host._target_bitrate_kbps)  # type: ignore[method-assign]
+
+            fb_loss = ControlFrame(
+                type=ControlType.STREAM_FEEDBACK,
+                payload=StreamFeedback(rtt_ms=50, loss_permille=50, fps=60, jitter_ms=10, rx_kbps=5000).encode(),
+            )
+            await host._handle_control_frame(fb_loss)
+            self.assertEqual(host._udp_burst_size, UDP_BURST_SIZE_WAN)
+            self.assertEqual(host._target_bitrate_kbps, CONSTRAINED_BITRATE_KBPS)
+            self.assertGreater(host._last_pacing_drop_at, 0.0)
+            self.assertEqual(scheduled, [CONSTRAINED_BITRATE_KBPS])
+
+            # Clean LAN (rtt=0ms, loss=0) raises pacing and after 25s restores bitrate
+            fb_clean = ControlFrame(
+                type=ControlType.STREAM_FEEDBACK,
+                payload=StreamFeedback(rtt_ms=0, loss_permille=0, fps=60, jitter_ms=1, rx_kbps=9500).encode(),
+            )
+            await host._handle_control_frame(fb_clean)
+            self.assertEqual(host._udp_burst_size, UDP_BURST_SIZE_LAN_MAX)
+            host._clean_link_since -= 26.0
+            host._last_bitrate_step_at -= 15.0
+            await host._handle_control_frame(fb_clean)
+            self.assertEqual(host._target_bitrate_kbps, DEFAULT_BITRATE_KBPS)
+            self.assertEqual(scheduled, [CONSTRAINED_BITRATE_KBPS, DEFAULT_BITRATE_KBPS])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

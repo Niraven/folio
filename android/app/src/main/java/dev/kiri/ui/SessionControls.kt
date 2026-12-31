@@ -177,11 +177,16 @@ fun SessionControls(
 
             val left by remember { derivedStateOf { edge > .5f } }
             val below by remember { derivedStateOf { lift > .5f } }
-            val gap = with(LocalDensity.current) { 10.dp.toPx() }
-            val availablePx = (if (below) spanY * lift else spanY * (1f - lift)) - gap
-            val room = with(LocalDensity.current) {
-                availablePx.coerceAtLeast(0f).toDp()
-            }.coerceAtMost((viewportMaxHeight - 80.dp).coerceAtLeast(0.dp))
+            val density = LocalDensity.current
+            val gap = with(density) { 10.dp.toPx() }
+            val room by remember(density, viewportMaxHeight, gap) {
+                derivedStateOf {
+                    if (!expanded && !hint) return@derivedStateOf 0.dp
+                    val availablePx = (if (below) spanY * lift else spanY * (1f - lift)) - gap
+                    with(density) { availablePx.coerceAtLeast(0f).toDp() }
+                        .coerceAtMost((viewportMaxHeight - 80.dp).coerceAtLeast(0.dp))
+                }
+            }
             val help = if (pad) {
                 "Trackpad: slide to move, tap to click, double-tap & hold to drag. Two fingers: scroll, pinch to zoom, or tap to right-click."
             } else {
@@ -474,65 +479,67 @@ fun SessionControls(
                                     .verticalScroll(rememberScrollState())
                             ) {
                                 for (saved in savedHosts) {
-                                    val isCurrent = saved.ip == activeHostIp
-                                    val isOnline = isCurrent || hostReachability[saved.ip] == true
-                                    val interaction = remember { MutableInteractionSource() }
-                                    val pressed by interaction.collectIsPressedAsState()
-                                    val pressScale by animateFloatAsState(
-                                        if (pressed) 0.96f else 1f,
-                                        TACTILE_SPRING,
-                                        label = "HostSwitchPress"
-                                    )
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 42.dp)
-                                            .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                                            .clip(KiriTheme.shapes.chip)
-                                            .background(
-                                                when {
-                                                    pressed -> colors.elevated
-                                                    isCurrent -> colors.cobalt.copy(alpha = 0.14f)
-                                                    else -> Color.Transparent
-                                                }
-                                            )
-                                            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                                                hapticTap()
-                                                expanded = false
-                                                interactionTick++
-                                                if (!isCurrent) onSwitchHost(saved)
-                                            }
-                                            .padding(horizontal = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Box(
-                                            Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
-                                                .border(
-                                                    1.dp,
-                                                    if (isOnline) colors.live else colors.inkFaint,
-                                                    CircleShape
+                                    key(saved.ip) {
+                                        val isCurrent = saved.ip == activeHostIp
+                                        val isOnline = isCurrent || hostReachability[saved.ip] == true
+                                        val interaction = remember { MutableInteractionSource() }
+                                        val pressed by interaction.collectIsPressedAsState()
+                                        val pressScale by animateFloatAsState(
+                                            if (pressed) 0.96f else 1f,
+                                            TACTILE_SPRING,
+                                            label = "HostSwitchPress"
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 42.dp)
+                                                .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                                .clip(KiriTheme.shapes.chip)
+                                                .background(
+                                                    when {
+                                                        pressed -> colors.elevated
+                                                        isCurrent -> colors.cobalt.copy(alpha = 0.14f)
+                                                        else -> Color.Transparent
+                                                    }
                                                 )
-                                        )
-                                        Text(
-                                            text = saved.name,
-                                            style = KiriTheme.type.body.copy(
-                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
-                                            ),
-                                            color = if (isCurrent) colors.ink else colors.inkDim,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = saved.osLabel,
-                                            style = KiriTheme.type.numericTiny,
-                                            color = colors.inkFaint,
-                                            maxLines = 1
-                                        )
+                                                .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                                                    hapticTap()
+                                                    expanded = false
+                                                    interactionTick++
+                                                    if (!isCurrent) onSwitchHost(saved)
+                                                }
+                                                .padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
+                                                    .border(
+                                                        1.dp,
+                                                        if (isOnline) colors.live else colors.inkFaint,
+                                                        CircleShape
+                                                    )
+                                            )
+                                            Text(
+                                                text = saved.name,
+                                                style = KiriTheme.type.body.copy(
+                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (isCurrent) colors.ink else colors.inkDim,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = saved.osLabel,
+                                                style = KiriTheme.type.numericTiny,
+                                                color = colors.inkFaint,
+                                                maxLines = 1
+                                            )
+                                        }
                                     }
                                 }
                             }

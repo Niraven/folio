@@ -255,6 +255,7 @@ class PcmPlayback(
         } finally {
             lock.unlock()
         }
+        runCatching { sink.discardBuffered() }
         if (worker != null && worker !== Thread.currentThread()) {
             try {
                 worker.join(STOP_JOIN_MS)

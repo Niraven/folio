@@ -231,7 +231,7 @@ class SurfaceTouchControllerTest {
         assertEquals(0, viewportPans)
         assertTrue(localEvents.any { it.kind == PointerKind.SCROLL && it.dy < 0f })
 
-        // Trackpad mode while zoomed: two-finger pinch still zooms locally.
+        // Trackpad mode while zoomed: two-finger pinch still zooms locally without a snap jump on trigger.
         localEvents.clear()
         zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 200L, 1000, 1000)
         zoomedController.onTouch(
@@ -244,7 +244,13 @@ class SurfaceTouchControllerTest {
             listOf(pt(0, 250f, 500f), pt(1, 550f, 500f)),
             0, 220L, 1000, 1000
         )
-        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 250f, 500f)), 0, 230L, 1000, 1000)
+        assertEquals(0, viewportPinches)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 220f, 500f), pt(1, 580f, 500f)),
+            0, 230L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 220f, 500f)), 0, 240L, 1000, 1000)
         assertTrue(viewportPinches > 0)
         assertTrue(localEvents.isEmpty())
 
@@ -263,6 +269,90 @@ class SurfaceTouchControllerTest {
         )
         zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 300f, 440f)), 0, 330L, 1000, 1000)
         assertTrue(viewportPans > 0)
+        assertTrue(localEvents.isEmpty())
+    }
+
+    @Test fun zoomedDirectPanBackNearOriginDoesNotLeakScroll() {
+        val localEvents = mutableListOf<PointerEvent>()
+        val panDeltas = mutableListOf<Pair<Float, Float>>()
+        val zoomedController = SurfaceTouchController(
+            sink = { localEvents += it },
+            isZoomed = { true },
+            onViewportGesture = { _, _, _, panDx, panDy -> panDeltas += panDx to panDy },
+            density = 3f
+        )
+        zoomedController.mode = SurfaceInputMode.DIRECT
+        zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 100L, 1000, 1000)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 500f), pt(1, 500f, 500f)),
+            1, 110L, 1000, 1000
+        )
+        // Pan away beyond slop (60px >= 24px).
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 440f), pt(1, 500f, 440f)),
+            0, 120L, 1000, 1000
+        )
+        // Pan back within slop of the original midpoint (totalPan = 2px < 24px).
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 498f), pt(1, 500f, 498f)),
+            0, 130L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 300f, 498f)), 0, 140L, 1000, 1000)
+
+        assertEquals(2, panDeltas.size)
+        assertEquals(-60f, panDeltas[0].second, 0.01f)
+        assertEquals(58f, panDeltas[1].second, 0.01f)
+        assertTrue(localEvents.isEmpty())
+    }
+
+    @Test fun liftingAndReplacingSecondFingerReanchorsWithoutJump() {
+        val localEvents = mutableListOf<PointerEvent>()
+        val gestures = mutableListOf<Triple<Float, Float, Float>>()
+        val zoomedController = SurfaceTouchController(
+            sink = { localEvents += it },
+            isZoomed = { true },
+            onViewportGesture = { scale, _, _, panDx, panDy -> gestures += Triple(scale, panDx, panDy) },
+            density = 3f
+        )
+        zoomedController.mode = SurfaceInputMode.DIRECT
+        zoomedController.onTouch(SurfaceTouchController.Action.DOWN, listOf(pt(0, 300f, 500f)), 0, 100L, 1000, 1000)
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 500f), pt(1, 500f, 500f)),
+            1, 110L, 1000, 1000
+        )
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 440f), pt(1, 500f, 440f)),
+            0, 120L, 1000, 1000
+        )
+        // Lift 2nd finger, then re-place far away.
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_UP,
+            listOf(pt(0, 300f, 440f), pt(1, 500f, 440f)),
+            1, 130L, 1000, 1000
+        )
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.POINTER_DOWN,
+            listOf(pt(0, 300f, 440f), pt(2, 700f, 800f)),
+            1, 140L, 1000, 1000
+        )
+        // Move both fingers by (0, -10) after re-placing.
+        zoomedController.onTouch(
+            SurfaceTouchController.Action.MOVE,
+            listOf(pt(0, 300f, 430f), pt(2, 700f, 790f)),
+            0, 150L, 1000, 1000
+        )
+        zoomedController.onTouch(SurfaceTouchController.Action.UP, listOf(pt(0, 300f, 430f)), 0, 160L, 1000, 1000)
+
+        assertEquals(2, gestures.size)
+        val (scale, dx, dy) = gestures.last()
+        assertEquals(1f, scale, 0.001f)
+        assertEquals(0f, dx, 0.01f)
+        assertEquals(-10f, dy, 0.01f)
         assertTrue(localEvents.isEmpty())
     }
 }

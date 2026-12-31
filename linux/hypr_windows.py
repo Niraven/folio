@@ -131,7 +131,7 @@ class HyprWindowController:
         clients = _run_hyprctl_json(["clients"])
         active = _run_hyprctl_json(["activewindow"])
         raw_workspaces = _run_hyprctl_json(["workspaces"])
-        active_ws = _run_hyprctl_json(["activeworkspace"])
+        monitors = _run_hyprctl_json(["monitors"])
 
         front_class = ""
         front_addr = ""
@@ -140,11 +140,29 @@ class HyprWindowController:
             front_addr = str(active.get("address") or "")
 
         active_ws_id = -1
-        if isinstance(active_ws, dict):
-            try:
-                active_ws_id = int(active_ws.get("id", -1))
-            except (TypeError, ValueError):
-                active_ws_id = -1
+        if isinstance(monitors, list):
+            for mon in monitors:
+                if not isinstance(mon, dict):
+                    continue
+                try:
+                    mon_id = int(mon.get("id", -1))
+                except (TypeError, ValueError):
+                    continue
+                if mon_id == target_monitor_id:
+                    aw = mon.get("activeWorkspace")
+                    if isinstance(aw, dict):
+                        try:
+                            active_ws_id = int(aw.get("id", -1))
+                        except (TypeError, ValueError):
+                            active_ws_id = -1
+                    break
+        if active_ws_id < 0:
+            active_ws = _run_hyprctl_json(["activeworkspace"])
+            if isinstance(active_ws, dict):
+                try:
+                    active_ws_id = int(active_ws.get("id", -1))
+                except (TypeError, ValueError):
+                    active_ws_id = -1
 
         workspaces: List[dict] = []
         if isinstance(raw_workspaces, list):
@@ -244,38 +262,47 @@ class HyprWindowController:
             encoded = encode_snap(selected)
         return encoded
 
-    def bring_window(self, window_id: int) -> bool:
+    @staticmethod
+    def _dispatch_ok(args: List[str], timeout: float = 1.5) -> bool:
+        try:
+            proc = subprocess.run(
+                ["hyprctl", "dispatch", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return proc.returncode == 0 and proc.stdout.strip() == "ok"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def bring_window(self, window_id: int, target_monitor_id: Optional[int] = None) -> bool:
         if (window_id & WORKSPACE_SWITCH_FLAG) != 0:
             ws_id = window_id & 0x7FFFFFFF
             if ws_id <= 0:
                 return False
-            try:
-                proc = subprocess.run(
-                    ["hyprctl", "dispatch", "workspace", str(ws_id)],
-                    capture_output=True,
-                    text=True,
-                    timeout=1.5,
-                    check=False,
-                )
-                return proc.returncode == 0
-            except (OSError, subprocess.SubprocessError):
-                return False
+            if target_monitor_id is not None:
+                monitors = _run_hyprctl_json(["monitors"])
+                if isinstance(monitors, list):
+                    for mon in monitors:
+                        if not isinstance(mon, dict):
+                            continue
+                        try:
+                            mon_id = int(mon.get("id", -1))
+                        except (TypeError, ValueError):
+                            continue
+                        if mon_id == target_monitor_id:
+                            if not mon.get("focused", False):
+                                mon_target = str(mon.get("name") or target_monitor_id)
+                                self._dispatch_ok(["focusmonitor", mon_target])
+                            break
+            return self._dispatch_ok(["workspace", str(ws_id)])
 
         addr = self._id_to_address.get(window_id)
         if not addr:
             # Refresh once in case window list wasn't queried recently
-            self.list_windows()
+            self.list_windows(target_monitor_id if target_monitor_id is not None else 0)
             addr = self._id_to_address.get(window_id)
         if not addr:
             return False
-        try:
-            proc = subprocess.run(
-                ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            return proc.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return self._dispatch_ok(["focuswindow", f"address:{addr}"])

@@ -71,6 +71,7 @@ class HevcAnnexBParser:
         self.last_pps: Optional[bytes] = None
         self.last_keyframe_au: Optional[bytes] = None
         self.last_keyframe_time: float = 0.0
+        self._frames_since_keyframe: int = 0
 
     def feed(self, chunk: bytes) -> List[tuple[bytes, bool]]:
         """Feeds raw Annex-B bytes and returns completed (annex_b_au, is_keyframe) tuples."""
@@ -183,6 +184,9 @@ class HevcAnnexBParser:
         if is_kf:
             self.last_keyframe_au = annex_b
             self.last_keyframe_time = time.monotonic()
+            self._frames_since_keyframe = 0
+        else:
+            self._frames_since_keyframe += 1
 
         return (annex_b, is_kf)
 
@@ -246,7 +250,7 @@ class VideoCapturePipeline:
                 "-c", "hevc",
                 "-bm", "cbr",
                 "-q", str(self._bitrate_kbps),
-                "-keyint", "2",
+                "-keyint", "1",
                 "-fm", "cfr",
                 "-tune", "performance",
                 "-cursor", "yes",
@@ -310,9 +314,14 @@ class VideoCapturePipeline:
         self._stderr_task = None
 
     async def request_immediate_keyframe(self) -> bool:
-        """Emits cached VPS/SPS/PPS+IDR immediately if available (0ms on static desktop)."""
+        """Emits cached VPS/SPS/PPS+IDR only on a true static desktop / initial prime.
+
+        Replaying a stale IDR after P-frames have already been encoded would corrupt
+        the decoder DPB and flash the display backwards; in that case we return False
+        and let the next live hardware IDR (<=1s with -keyint 1) satisfy the request.
+        """
         cached = self._parser.last_keyframe_au
-        if cached is None or not self._running:
+        if cached is None or not self._running or self._parser._frames_since_keyframe != 0:
             return False
         self._frame_seq = (self._frame_seq + 1) & 0xFFFFFFFF
         unit = EncodedAccessUnit(

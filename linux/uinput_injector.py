@@ -182,6 +182,7 @@ class UInputInjector:
         self._layout: Optional[DesktopLayout] = None
         self._held_buttons: Set[Tuple[_UInputDevice, int]] = set()
         self._held_keys: Set[int] = set()
+        self._phys_held_mods: Set[int] = set()
         self._synth_mods_by_key: Dict[int, List[int]] = {}
         self._rel_rem_x: float = 0.0
         self._rel_rem_y: float = 0.0
@@ -234,6 +235,7 @@ class UInputInjector:
         self._scroll_rem_y = 0.0
         self._wheel_rem_x = 0.0
         self._wheel_rem_y = 0.0
+        self._phys_held_mods.clear()
         self._synth_mods_by_key.clear()
         if self._held_buttons:
             touched_devs: Set[_UInputDevice] = set()
@@ -349,9 +351,9 @@ class UInputInjector:
                         self._wheel_rem_x = 0.0
                         self._wheel_rem_y = 0.0
                     self._last_scroll_time = now
-                    # Folio sends pixel-scaled scroll deltas; 120 hi-res units = 1 detent (~15px)
-                    self._scroll_rem_y += ev.dy * 8.0
-                    self._scroll_rem_x += ev.dx * 8.0
+                    # Folio sends pixel-scaled scroll deltas; 2.5x matches macOS natural scroll distance
+                    self._scroll_rem_y += ev.dy * 2.5
+                    self._scroll_rem_x += ev.dx * 2.5
                     hi_y = int(self._scroll_rem_y)
                     hi_x = int(self._scroll_rem_x)
                     self._scroll_rem_y -= hi_y
@@ -380,11 +382,14 @@ class UInputInjector:
                 elif ev.kind == PointerKind.PINCH:
                     zoom_key = KEY_EQUAL if ev.dy >= 0 else KEY_MINUS
                     if self._kbd_dev is not None:
-                        self._kbd_dev.emit(EV_KEY, KEY_LEFTCTRL, 1)
+                        ctrl_already_held = KEY_LEFTCTRL in self._held_keys
+                        if not ctrl_already_held:
+                            self._kbd_dev.emit(EV_KEY, KEY_LEFTCTRL, 1)
                         self._kbd_dev.emit(EV_KEY, zoom_key, 1)
                         self._kbd_dev.syn()
                         self._kbd_dev.emit(EV_KEY, zoom_key, 0)
-                        self._kbd_dev.emit(EV_KEY, KEY_LEFTCTRL, 0)
+                        if not ctrl_already_held:
+                            self._kbd_dev.emit(EV_KEY, KEY_LEFTCTRL, 0)
                         self._kbd_dev.syn()
             except OSError as exc:
                 log.warning("uinput pointer emit failed: %s", exc)
@@ -419,36 +424,51 @@ class UInputInjector:
             is_mod_key = keycode in MODIFIER_MACOS_KEYCODES
             try:
                 if is_down:
-                    if modifiers != 0 and not is_mod_key:
+                    if is_mod_key:
+                        self._phys_held_mods.add(linux_key)
+                    elif modifiers != 0:
                         wanted_mods = modifier_mask_to_linux_keys(modifiers)
-                        synth_mods = [m for m in wanted_mods if m not in self._held_keys]
-                        if synth_mods:
-                            for m in synth_mods:
-                                self._kbd_dev.emit(EV_KEY, m, 1)
-                                self._held_keys.add(m)
+                        non_phys_mods = [m for m in wanted_mods if m not in self._phys_held_mods]
+                        if non_phys_mods:
+                            for m in non_phys_mods:
+                                if m not in self._held_keys:
+                                    self._kbd_dev.emit(EV_KEY, m, 1)
+                                    self._held_keys.add(m)
                             existing = self._synth_mods_by_key.get(linux_key)
                             if existing is not None:
-                                for m in synth_mods:
+                                for m in non_phys_mods:
                                     if m not in existing:
                                         existing.append(m)
                             else:
-                                self._synth_mods_by_key[linux_key] = synth_mods
-                    self._held_keys.add(linux_key)
+                                self._synth_mods_by_key[linux_key] = list(non_phys_mods)
                     self._kbd_dev.emit(EV_KEY, linux_key, 1)
+                    self._held_keys.add(linux_key)
                     self._kbd_dev.syn()
                 else:
-                    self._held_keys.discard(linux_key)
+                    released_keys = [linux_key]
                     self._kbd_dev.emit(EV_KEY, linux_key, 0)
-                    synth_mods = self._synth_mods_by_key.pop(linux_key, [])
+                    synth_mods = self._synth_mods_by_key.get(linux_key, [])
                     if synth_mods:
                         still_needed = {
-                            m for mods in self._synth_mods_by_key.values() for m in mods
+                            m
+                            for k, mods in self._synth_mods_by_key.items()
+                            if k != linux_key
+                            for m in mods
                         }
                         for m in reversed(synth_mods):
-                            if m not in still_needed and m in self._held_keys:
-                                self._held_keys.discard(m)
+                            if (
+                                m not in still_needed
+                                and m not in self._phys_held_mods
+                                and m in self._held_keys
+                            ):
                                 self._kbd_dev.emit(EV_KEY, m, 0)
+                                released_keys.append(m)
                     self._kbd_dev.syn()
+                    self._synth_mods_by_key.pop(linux_key, None)
+                    if is_mod_key:
+                        self._phys_held_mods.discard(linux_key)
+                    for k in released_keys:
+                        self._held_keys.discard(k)
             except OSError as exc:
                 log.warning("uinput key emit failed: %s", exc)
 

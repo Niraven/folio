@@ -64,7 +64,9 @@ CONSTRAINED_BITRATE_KBPS = 6_000
 LOSS_WINDOW_SEC = 6.0
 LOSS_BURST_THRESHOLD = 3
 BITRATE_STEP_COOLDOWN_SEC = 12.0
+BITRATE_RECOVERY_SEC = 25.0
 PACING_RECOVERY_SEC = 20.0
+UDP_SEND_QUEUE_MAXSIZE = 2
 
 
 def load_paired_phone_ip() -> str:
@@ -150,10 +152,16 @@ class FolioLinuxHost:
         self._last_clipboard_seen: Optional[str] = None
         self._last_clipboard_from_phone: Optional[str] = None
 
-        self._send_lock = asyncio.Lock()
+        self._udp_queue: asyncio.Queue[EncodedAccessUnit] = asyncio.Queue(maxsize=UDP_SEND_QUEUE_MAXSIZE)
+        self._udp_sender_task: Optional[asyncio.Task[None]] = None
+        self._udp_frame_seq: int = 0
+        self._pending_layout: Optional[Tuple[ResizeRequest, int]] = None
+        self._layout_task: Optional[asyncio.Task[None]] = None
         self._udp_burst_size: int = UDP_BURST_SIZE_LAN
         self._target_bitrate_kbps: int = DEFAULT_BITRATE_KBPS
         self._last_idr_sent_at: float = 0.0
+        self._last_pacing_drop_at: float = 0.0
+        self._clean_link_since: float = 0.0
         self._idr_request_times: list[float] = []
         self._last_bitrate_step_at: float = 0.0
 
@@ -174,6 +182,7 @@ class FolioLinuxHost:
             local_addr=("0.0.0.0", MEDIA_PORT),
         )
         self._watchdog_task = asyncio.create_task(self._heartbeat_watchdog())
+        self._udp_sender_task = asyncio.create_task(self._udp_sender_loop())
         log.info(
             "Folio Linux Host ready | peer=%s | TCP %d | UDP %d | monitor=%s | uinput=%s",
             self.peer_ip,
@@ -186,6 +195,13 @@ class FolioLinuxHost:
     async def stop(self) -> None:
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
+        if self._udp_sender_task is not None:
+            self._udp_sender_task.cancel()
+            try:
+                await self._udp_sender_task
+            except asyncio.CancelledError:
+                pass
+            self._udp_sender_task = None
         await self._disconnect_client()
         await self.pipeline.stop()
         if self._tcp_server is not None:
@@ -286,6 +302,13 @@ class FolioLinuxHost:
             if self._control_writer is writer:
                 await self._disconnect_client()
 
+    def _drain_udp_queue(self) -> None:
+        while not self._udp_queue.empty():
+            try:
+                self._udp_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     async def _disconnect_client(self) -> None:
         self._stop_clipboard_monitor()
         self._control_ready = False
@@ -295,14 +318,27 @@ class FolioLinuxHost:
         self._needs_keyframe = True
         self._client_revision = None
         self._last_resize_req = None
+        self._pending_layout = None
         self._capture_restart_attempts = 0
         self._generation += 1
         self._udp_burst_size = UDP_BURST_SIZE_LAN
         self._target_bitrate_kbps = DEFAULT_BITRATE_KBPS
         self._last_idr_sent_at = 0.0
+        self._last_pacing_drop_at = 0.0
+        self._clean_link_since = 0.0
         self._idr_request_times.clear()
         self._last_bitrate_step_at = 0.0
+        self._drain_udp_queue()
         self.injector.release_all()
+
+        layout_task = self._layout_task
+        self._layout_task = None
+        if layout_task is not None and not layout_task.done():
+            layout_task.cancel()
+            try:
+                await layout_task
+            except asyncio.CancelledError:
+                pass
 
         writer = self._control_writer
         self._control_writer = None
@@ -348,7 +384,7 @@ class FolioLinuxHost:
             self._client_revision = frame.layout_rev
             self._last_resize_req = req
             self._capture_restart_attempts = 0
-            await self._configure_capture(req, frame.layout_rev)
+            self._schedule_capture(req, frame.layout_rev)
 
         elif frame.type == ControlType.INPUT_POINTER:
             if not self._capture_active or frame.layout_rev != self._current_layout_rev:
@@ -372,6 +408,8 @@ class FolioLinuxHost:
             self._idr_request_times = [t for t in self._idr_request_times if now - t <= LOSS_WINDOW_SEC]
             self._idr_request_times.append(now)
             if len(self._idr_request_times) >= LOSS_BURST_THRESHOLD:
+                self._last_pacing_drop_at = now
+                self._clean_link_since = 0.0
                 if self._udp_burst_size != UDP_BURST_SIZE_WAN:
                     self._udp_burst_size = UDP_BURST_SIZE_WAN
                     log.info("WAN/loss burst detected; stepping UDP pacing down to %d pkts/ms", self._udp_burst_size)
@@ -383,7 +421,7 @@ class FolioLinuxHost:
                     self._target_bitrate_kbps = CONSTRAINED_BITRATE_KBPS
                     self._last_bitrate_step_at = now
                     log.info("Stepping encoder bitrate down to %d kbps for smooth WAN recovery", self._target_bitrate_kbps)
-                    await self._configure_capture(self._last_resize_req, self._current_layout_rev)
+                    self._schedule_capture(self._last_resize_req, self._current_layout_rev)
                     return
             if now - self._last_idr_sent_at < MIN_IDR_INTERVAL_SEC:
                 return
@@ -409,10 +447,8 @@ class FolioLinuxHost:
                 return
             (wid,) = struct.unpack_from("!I", frame.payload, 0)
             target_mon_id = self._desktop_layout.target.monitor_id if self._desktop_layout else 0
-            moved = await asyncio.to_thread(self.windows.bring_window, wid)
+            moved = await asyncio.to_thread(self.windows.bring_window, wid, target_mon_id)
             log.info("BRING_WINDOW id=%d success=%s", wid, moved)
-            if moved:
-                await self.pipeline.request_immediate_keyframe()
             payload = await asyncio.to_thread(self.windows.list_windows, target_mon_id)
             self._send_control(
                 ControlFrame(
@@ -452,6 +488,8 @@ class FolioLinuxHost:
                 return
             now = time.monotonic()
             if fb.loss_permille >= 20 or fb.rtt_ms >= 35:
+                self._last_pacing_drop_at = now
+                self._clean_link_since = 0.0
                 if self._udp_burst_size != UDP_BURST_SIZE_WAN:
                     self._udp_burst_size = UDP_BURST_SIZE_WAN
                     log.info(
@@ -473,15 +511,33 @@ class FolioLinuxHost:
                         fb.loss_permille / 10.0,
                         self._target_bitrate_kbps,
                     )
-                    await self._configure_capture(self._last_resize_req, self._current_layout_rev)
-            elif fb.loss_permille == 0 and 0 < fb.rtt_ms <= 15:
-                if self._udp_burst_size < UDP_BURST_SIZE_LAN_MAX:
+                    self._schedule_capture(self._last_resize_req, self._current_layout_rev)
+            elif fb.loss_permille == 0:
+                if self._clean_link_since == 0.0:
+                    self._clean_link_since = now
+                if 0 <= fb.rtt_ms <= 15 and self._udp_burst_size < UDP_BURST_SIZE_LAN_MAX:
                     self._udp_burst_size = UDP_BURST_SIZE_LAN_MAX
                     log.info(
                         "STREAM_FEEDBACK (clean LAN rtt=%dms): raising UDP pacing to %d pkts/ms",
                         fb.rtt_ms,
                         self._udp_burst_size,
                     )
+                if (
+                    self._target_bitrate_kbps < DEFAULT_BITRATE_KBPS
+                    and self._last_resize_req is not None
+                    and now - self._clean_link_since >= BITRATE_RECOVERY_SEC
+                    and now - self._last_bitrate_step_at >= BITRATE_STEP_COOLDOWN_SEC
+                ):
+                    self._target_bitrate_kbps = DEFAULT_BITRATE_KBPS
+                    self._last_bitrate_step_at = now
+                    log.info(
+                        "STREAM_FEEDBACK (clean link %.0fs): restoring bitrate to %d kbps",
+                        now - self._clean_link_since,
+                        self._target_bitrate_kbps,
+                    )
+                    self._schedule_capture(self._last_resize_req, self._current_layout_rev)
+            else:
+                self._clean_link_since = 0.0
 
         elif frame.type == ControlType.AGENT_STOP:
             self.injector.release_all()
@@ -493,15 +549,50 @@ class FolioLinuxHost:
                 )
             )
 
-    async def _configure_capture(self, req: ResizeRequest, layout_rev: int) -> None:
+    def _schedule_capture(self, req: ResizeRequest, layout_rev: int) -> None:
         self._current_layout_rev = layout_rev
         self._generation += 1
-        gen = self._generation
         self._capture_active = False
         self._needs_keyframe = True
+        self._drain_udp_queue()
         self.injector.release_all()
+        self._pending_layout = (req, layout_rev)
+        if self._layout_task is None or self._layout_task.done():
+            self._layout_task = asyncio.create_task(self._run_layout_loop())
+
+    async def _run_layout_loop(self) -> None:
+        try:
+            while self._pending_layout is not None and self._control_ready:
+                req, layout_rev = self._pending_layout
+                self._pending_layout = None
+                gen = self._generation
+                try:
+                    await self._configure_capture(req, layout_rev, gen=gen)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.error("Capture configuration failed rev=%d gen=%d: %s", layout_rev, gen, exc)
+        except asyncio.CancelledError:
+            pass
+
+    async def _configure_capture(
+        self,
+        req: ResizeRequest,
+        layout_rev: int,
+        gen: Optional[int] = None,
+    ) -> None:
+        if gen is None:
+            self._current_layout_rev = layout_rev
+            self._generation += 1
+            gen = self._generation
+            self._capture_active = False
+            self._needs_keyframe = True
+            self._drain_udp_queue()
+            self.injector.release_all()
 
         layout = await asyncio.to_thread(query_desktop_layout, self.preferred_monitor)
+        if self._generation != gen or not self._control_ready:
+            return
         self._desktop_layout = layout
         self.injector.update_layout(layout)
 
@@ -527,8 +618,10 @@ class FolioLinuxHost:
             generation=gen,
             bitrate_kbps=self._target_bitrate_kbps,
         )
-        if self._generation == gen:
+        if self._generation == gen and self._control_ready:
             self._capture_active = True
+        elif self._pending_layout is None:
+            await self.pipeline.stop()
 
     async def _on_capture_stopped(
         self,
@@ -563,70 +656,98 @@ class FolioLinuxHost:
         await asyncio.sleep(CAPTURE_RESTART_BACKOFF_SEC)
         if not self._control_ready or generation != self._generation:
             return
-        await self._configure_capture(req, layout_rev)
+        self._schedule_capture(req, layout_rev)
 
     async def _on_access_unit(self, unit: EncodedAccessUnit) -> None:
+        """Non-blocking handoff from capture pipe reader to the UDP sender task."""
         if not self._control_ready or not self._udp_ready or self._udp_peer is None:
             return
         if unit.generation != self._generation:
             return
         if self._needs_keyframe and not unit.is_keyframe:
             return
-        transport = self._udp_transport
-        if transport is None or transport.is_closing():
+        if self._udp_queue.full():
+            if unit.is_keyframe:
+                self._drain_udp_queue()
+                self._udp_queue.put_nowait(unit)
+            else:
+                # Drop non-keyframe under backpressure and wait for the next IDR
+                # so pipe backlog never accumulates and HEVC DPB stays intact.
+                self._needs_keyframe = True
             return
+        self._udp_queue.put_nowait(unit)
 
-        flags = MediaFlags.NONE
-        if unit.is_hevc:
-            flags |= MediaFlags.HEVC
-        if unit.is_keyframe:
-            flags |= MediaFlags.KEYFRAME
+    async def _udp_sender_loop(self) -> None:
+        try:
+            while True:
+                unit = await self._udp_queue.get()
+                if not self._control_ready or not self._udp_ready or self._udp_peer is None:
+                    continue
+                if unit.generation != self._generation:
+                    continue
+                if self._needs_keyframe and not unit.is_keyframe:
+                    continue
+                transport = self._udp_transport
+                if transport is None or transport.is_closing():
+                    continue
 
-        packets = KiriFec.slice_frame(
-            frame_data=unit.annex_b,
-            flags=flags,
-            layout_rev=unit.layout_rev,
-            frame_seq=unit.frame_seq,
-            timestamp_us=unit.timestamp_us,
-            include_parity=True,
-            slice_payload=FOLD_VIDEO_SLICE_PAYLOAD,
-        )
-        if not packets:
-            return
+                flags = MediaFlags.NONE
+                if unit.is_hevc:
+                    flags |= MediaFlags.HEVC
+                if unit.is_keyframe:
+                    flags |= MediaFlags.KEYFRAME
 
-        if (
-            self._udp_burst_size < UDP_BURST_SIZE_LAN
-            and self._last_idr_sent_at > 0.0
-            and time.monotonic() - self._last_idr_sent_at >= PACING_RECOVERY_SEC
-        ):
-            self._udp_burst_size = UDP_BURST_SIZE_LAN
-            log.info("Clean link sustained; restoring UDP pacing to %d pkts/ms", self._udp_burst_size)
+                self._udp_frame_seq = (self._udp_frame_seq + 1) & 0xFFFFFFFF
+                frame_seq = self._udp_frame_seq
 
-        peer = self._udp_peer
-        burst_size = self._udp_burst_size
-        async with self._send_lock:
-            for start in range(0, len(packets), burst_size):
-                if (
-                    not self._control_ready
-                    or not self._udp_ready
-                    or self._udp_peer != peer
-                    or unit.generation != self._generation
-                ):
-                    return
-                for pkt in packets[start : start + burst_size]:
-                    transport.sendto(pkt.encode(), peer)
-                if start + burst_size < len(packets):
-                    await asyncio.sleep(UDP_BURST_INTERVAL_SEC)
-            if self._needs_keyframe and unit.is_keyframe:
-                log.info(
-                    "First UDP keyframe sent rev=%d seq=%d bytes=%d packets=%d",
-                    unit.layout_rev,
-                    unit.frame_seq,
-                    len(unit.annex_b),
-                    len(packets),
+                packets = KiriFec.slice_frame(
+                    frame_data=unit.annex_b,
+                    flags=flags,
+                    layout_rev=unit.layout_rev,
+                    frame_seq=frame_seq,
+                    timestamp_us=unit.timestamp_us,
+                    include_parity=True,
+                    slice_payload=FOLD_VIDEO_SLICE_PAYLOAD,
                 )
-                self._needs_keyframe = False
-                self._capture_restart_attempts = 0
+                if not packets:
+                    continue
+
+                if (
+                    self._udp_burst_size < UDP_BURST_SIZE_LAN
+                    and self._last_pacing_drop_at > 0.0
+                    and time.monotonic() - self._last_pacing_drop_at >= PACING_RECOVERY_SEC
+                ):
+                    self._udp_burst_size = UDP_BURST_SIZE_LAN
+                    log.info("Clean link sustained; restoring UDP pacing to %d pkts/ms", self._udp_burst_size)
+
+                peer = self._udp_peer
+                burst_size = self._udp_burst_size
+                aborted = False
+                for start in range(0, len(packets), burst_size):
+                    if (
+                        not self._control_ready
+                        or not self._udp_ready
+                        or self._udp_peer != peer
+                        or unit.generation != self._generation
+                    ):
+                        aborted = True
+                        break
+                    for pkt in packets[start : start + burst_size]:
+                        transport.sendto(pkt.encode(), peer)
+                    if start + burst_size < len(packets):
+                        await asyncio.sleep(UDP_BURST_INTERVAL_SEC)
+                if not aborted and self._needs_keyframe and unit.is_keyframe:
+                    log.info(
+                        "First UDP keyframe sent rev=%d seq=%d bytes=%d packets=%d",
+                        unit.layout_rev,
+                        frame_seq,
+                        len(unit.annex_b),
+                        len(packets),
+                    )
+                    self._needs_keyframe = False
+                    self._capture_restart_attempts = 0
+        except asyncio.CancelledError:
+            pass
 
     async def _heartbeat_watchdog(self) -> None:
         try:

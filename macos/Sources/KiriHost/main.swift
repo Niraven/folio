@@ -71,8 +71,14 @@ final class KiriHostCoordinator {
         pipeline.onSystemAudio = { [transport] packet, generation, revision, token in
             transport.sendSystemAudio(packet, generation: generation, revision: revision, token: token)
         }
-        pipeline.onEncodedFrame = { [transport] unit, completion in
+        pipeline.onEncodedFrame = { [weak self, transport] unit, completion in
             transport.sendEncodedFrame(unit, completion: completion)
+            if unit.isKeyframe {
+                DispatchQueue.main.async {
+                    guard let self, self.generation == unit.generation else { return }
+                    self.recoveryAttempts = 0
+                }
+            }
         }
         pipeline.onEncoderStatusChange = { status in
             menu.setEncoder(status)

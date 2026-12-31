@@ -100,26 +100,28 @@ public struct ControlFrame: Sendable, Equatable {
     }
 
     public static func decode(from buffer: inout Data) -> ControlFrame? {
-        guard buffer.count >= KiriWire.controlHeaderSize else { return nil }
-        let magic = buffer.readBigEndianUInt32(at: 0)
-        guard magic == KiriWire.magic else {
-            // Resync stream by dropping 1 byte
-            buffer.removeFirst()
-            return nil
+        while buffer.count >= KiriWire.controlHeaderSize {
+            let magic = buffer.readBigEndianUInt32(at: 0)
+            guard magic == KiriWire.magic else {
+                // Resync stream by dropping 1 byte
+                buffer.removeFirst()
+                continue
+            }
+            guard let type = ControlType(rawValue: buffer[buffer.startIndex + 4]) else {
+                buffer.removeFirst(KiriWire.controlHeaderSize)
+                continue
+            }
+            let flags = buffer[buffer.startIndex + 5]
+            let rev = buffer.readBigEndianUInt32(at: 6)
+            let seq = buffer.readBigEndianUInt32(at: 10)
+            let len = Int(buffer.readBigEndianUInt32(at: 14))
+            guard buffer.count >= KiriWire.controlHeaderSize + len else { return nil }
+            let start = buffer.startIndex + KiriWire.controlHeaderSize
+            let payload = Data(buffer[start..<(start + len)])
+            buffer.removeFirst(KiriWire.controlHeaderSize + len)
+            return ControlFrame(type: type, flags: flags, layoutRev: rev, seq: seq, payload: payload)
         }
-        guard let type = ControlType(rawValue: buffer[buffer.startIndex + 4]) else {
-            buffer.removeFirst(KiriWire.controlHeaderSize)
-            return nil
-        }
-        let flags = buffer[buffer.startIndex + 5]
-        let rev = buffer.readBigEndianUInt32(at: 6)
-        let seq = buffer.readBigEndianUInt32(at: 10)
-        let len = Int(buffer.readBigEndianUInt32(at: 14))
-        guard buffer.count >= KiriWire.controlHeaderSize + len else { return nil }
-        let start = buffer.startIndex + KiriWire.controlHeaderSize
-        let payload = Data(buffer[start..<(start + len)])
-        buffer.removeFirst(KiriWire.controlHeaderSize + len)
-        return ControlFrame(type: type, flags: flags, layoutRev: rev, seq: seq, payload: payload)
+        return nil
     }
 }
 

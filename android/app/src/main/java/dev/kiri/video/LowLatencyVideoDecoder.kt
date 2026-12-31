@@ -106,11 +106,12 @@ internal class LowLatencyVideoDecoder(
         rev = frame.rev
         val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val format = MediaFormat.createVideoFormat(mime, viewport.width, viewport.height).apply {
-            if (lowLatency) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (lowLatency) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps.coerceIn(60, 120))
+            }
             setInteger(MediaFormat.KEY_PRIORITY, 0)
-            // Hint peak hardware decoder clock for minimum decode latency while surface locks display pacing at 60 fps.
-            setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(frame.bytes.size, viewport.width * viewport.height))
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(frame.bytes.size * 2, viewport.width * viewport.height))
         }
         val dec = MediaCodec.createDecoderByType(mime)
         codec = dec

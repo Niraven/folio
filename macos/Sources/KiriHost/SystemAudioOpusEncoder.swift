@@ -25,6 +25,12 @@ final class SystemAudioOpusEncoder {
     private static let maxPcmFallbackBytes: Int = 960 // 480 samples (10 ms), matches Android PcmDownlinkFormat
     private static let maxOpusPacketBytes: Int = 1275
 
+    private enum OpusEncodeResult {
+        case packet(Data)
+        case priming
+        case failed
+    }
+
     private let inputFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: sampleRate,
@@ -55,7 +61,17 @@ final class SystemAudioOpusEncoder {
             return emitPcmFallback(packet.pcm16LE, baseTimestampUs: packet.timestampUs)
         }
 
-        if frameTimestampUs == nil {
+        if let baseTs = frameTimestampUs {
+            let bufferedUs = UInt64(pcmBuffer.count / 2) * 1_000_000 / UInt64(Self.sampleRate)
+            let expectedTs = baseTs &+ bufferedUs
+            let gap = packet.timestampUs >= expectedTs
+                ? (packet.timestampUs - expectedTs)
+                : (expectedTs - packet.timestampUs)
+            if gap > 100_000 {
+                pcmBuffer.removeAll(keepingCapacity: true)
+                frameTimestampUs = packet.timestampUs
+            }
+        } else {
             frameTimestampUs = packet.timestampUs
         }
         pcmBuffer.append(packet.pcm16LE)
@@ -67,13 +83,17 @@ final class SystemAudioOpusEncoder {
             let ts = frameTimestampUs ?? packet.timestampUs
             frameTimestampUs = pcmBuffer.isEmpty ? nil : ts &+ Self.frameDurationUs
 
-            if let opusPayload = encodeOpusFrame(frameData, converter: conv, opusFormat: format) {
+            switch encodeOpusFrame(frameData, converter: conv, opusFormat: format) {
+            case .packet(let opusPayload):
                 output.append(EncodedAudioPacket(
                     payload: opusPayload,
                     timestampUs: monotonicTimestamp(ts),
                     isOpus: true
                 ))
-            } else {
+            case .priming:
+                // CoreAudio Opus encoder buffers the initial priming frame before emitting packet 0.
+                continue
+            case .failed:
                 // Gracefully fall back to raw PCM16 for this frame and any buffered tail.
                 converter = nil
                 opusFormat = nil
@@ -86,7 +106,7 @@ final class SystemAudioOpusEncoder {
                     frameTimestampUs = nil
                     output.append(contentsOf: emitPcmFallback(tail, baseTimestampUs: tailTs))
                 }
-                break
+                return output
             }
         }
         return output
@@ -119,12 +139,12 @@ final class SystemAudioOpusEncoder {
         _ pcm16LE: Data,
         converter: AVAudioConverter,
         opusFormat: AVAudioFormat
-    ) -> Data? {
+    ) -> OpusEncodeResult {
         guard let inputBuffer = AVAudioPCMBuffer(
             pcmFormat: inputFormat,
             frameCapacity: AVAudioFrameCount(Self.frameSamples)
         ), let dst = inputBuffer.int16ChannelData?[0] else {
-            return nil
+            return .failed
         }
         inputBuffer.frameLength = AVAudioFrameCount(Self.frameSamples)
         pcm16LE.withUnsafeBytes { raw in
@@ -144,11 +164,25 @@ final class SystemAudioOpusEncoder {
         let status = converter.convert(to: compressed, error: &error) { _, outStatus in
             feeder.next(outStatus)
         }
-        guard status != .error, error == nil, compressed.byteLength > 0 else {
+        if status == .error || error != nil {
             hostLog("[KiriHost] Opus encode failed (\(error?.localizedDescription ?? "status=\(status.rawValue)")), falling back to PCM16")
-            return nil
+            return .failed
         }
-        return Data(bytes: compressed.data, count: Int(compressed.byteLength))
+        if status == .inputRanDry && (compressed.byteLength == 0 || compressed.packetCount == 0) {
+            return .priming
+        }
+        guard compressed.byteLength > 0, compressed.packetCount > 0 else {
+            hostLog("[KiriHost] Opus encode produced empty output (status=\(status.rawValue)), falling back to PCM16")
+            return .failed
+        }
+        if let desc = compressed.packetDescriptions?[0], desc.mDataByteSize > 0 {
+            let start = Int(desc.mStartOffset)
+            let size = Int(desc.mDataByteSize)
+            if start >= 0 && start + size <= Int(compressed.byteLength) {
+                return .packet(Data(bytes: compressed.data.advanced(by: start), count: size))
+            }
+        }
+        return .packet(Data(bytes: compressed.data, count: Int(compressed.byteLength)))
     }
 
     private func emitPcmFallback(_ pcm16LE: Data, baseTimestampUs: UInt64) -> [EncodedAudioPacket] {

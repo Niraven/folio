@@ -68,8 +68,6 @@ internal class SurfaceTouchController(
     private var startY = 0f
     private var lastX = 0f
     private var lastY = 0f
-    private var lastW = 1f
-    private var lastH = 1f
     private var downTimeMs = 0L
     private var lastTapUpMs = 0L
     private var movedBeyondSlop = false
@@ -84,6 +82,7 @@ internal class SurfaceTouchController(
     private var twoFingerLastPinchSpan = 0f
     private var twoFingerScrolled = false
     private var twoFingerPinched = false
+    private var twoFingerNeedsReanchor = false
     private var lastPinchEmitMs = 0L
 
     fun onMotionEvent(event: MotionEvent, width: Int, height: Int) {
@@ -114,8 +113,6 @@ internal class SurfaceTouchController(
     ) {
         val w = width.coerceAtLeast(1).toFloat()
         val h = height.coerceAtLeast(1).toFloat()
-        lastW = w
-        lastH = h
 
         when (action) {
             Action.CANCEL -> cancel()
@@ -150,6 +147,13 @@ internal class SurfaceTouchController(
                     }
                     lastTapUpMs = 0L
                     beginTwoFinger(points[0], points[1], timeMs)
+                } else if (gesture == Gesture.TWO_FINGER && points.size == 2 && twoFingerNeedsReanchor) {
+                    val a = points[0]
+                    val b = points[1]
+                    twoFingerLastMidX = (a.x + b.x) * 0.5f
+                    twoFingerLastMidY = (a.y + b.y) * 0.5f
+                    twoFingerLastPinchSpan = hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()).toFloat()
+                    twoFingerNeedsReanchor = false
                 }
             }
 
@@ -161,11 +165,11 @@ internal class SurfaceTouchController(
                         if (dist >= directSlop) {
                             gesture = Gesture.DIRECT_DRAG
                             movedBeyondSlop = true
-                            val sx = normX(startX, w)
-                            val sy = normY(startY, h)
+                            val (sx, sy) = norm(startX, startY, w, h)
+                            val (nx, ny) = norm(p.x, p.y, w, h)
                             emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, sx, sy))
                             emit(PointerEvent(PointerKind.LEFT_DOWN, sx, sy))
-                            emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, normX(p.x, w), normY(p.y, h)))
+                            emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, nx, ny))
                         }
                         lastX = p.x
                         lastY = p.y
@@ -175,7 +179,8 @@ internal class SurfaceTouchController(
                         val p = points.find { it.id == primaryId } ?: points.firstOrNull() ?: return
                         lastX = p.x
                         lastY = p.y
-                        emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, normX(p.x, w), normY(p.y, h)))
+                        val (nx, ny) = norm(p.x, p.y, w, h)
+                        emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, nx, ny))
                     }
 
                     Gesture.TRACKPAD_MOVE, Gesture.TRACKPAD_DRAG -> {
@@ -202,13 +207,16 @@ internal class SurfaceTouchController(
             }
 
             Action.POINTER_UP -> {
+                val remaining = points.size - 1
+                if (gesture == Gesture.TWO_FINGER && remaining == 1) {
+                    twoFingerNeedsReanchor = true
+                }
                 if (gesture == Gesture.TWO_FINGER && points.size <= 2) {
                     if (!twoFingerScrolled && !twoFingerPinched &&
                         (timeMs - twoFingerStartMs) <= TWO_FINGER_TAP_MS
                     ) {
                         if (mode == SurfaceInputMode.DIRECT) {
-                            val nx = normX(twoFingerMidX, w)
-                            val ny = normY(twoFingerMidY, h)
+                            val (nx, ny) = norm(twoFingerMidX, twoFingerMidY, w, h)
                             emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, nx, ny))
                             emit(PointerEvent(PointerKind.RIGHT_DOWN, nx, ny))
                             emit(PointerEvent(PointerKind.RIGHT_UP, nx, ny))
@@ -227,8 +235,7 @@ internal class SurfaceTouchController(
                 val uy = p?.y ?: lastY
                 when (gesture) {
                     Gesture.DIRECT_PENDING -> {
-                        val nx = normX(ux, w)
-                        val ny = normY(uy, h)
+                        val (nx, ny) = norm(ux, uy, w, h)
                         if (timeMs - downTimeMs >= LONG_PRESS_MS) {
                             emit(PointerEvent(PointerKind.MOVE_ABSOLUTE, nx, ny))
                             emit(PointerEvent(PointerKind.RIGHT_DOWN, nx, ny))
@@ -241,7 +248,8 @@ internal class SurfaceTouchController(
                     }
 
                     Gesture.DIRECT_DRAG -> {
-                        emit(PointerEvent(PointerKind.LEFT_UP, normX(ux, w), normY(uy, h)))
+                        val (nx, ny) = norm(ux, uy, w, h)
+                        emit(PointerEvent(PointerKind.LEFT_UP, nx, ny))
                     }
 
                     Gesture.TRACKPAD_MOVE -> {
@@ -285,6 +293,7 @@ internal class SurfaceTouchController(
         twoFingerLastPinchSpan = twoFingerStartSpan
         twoFingerScrolled = false
         twoFingerPinched = false
+        twoFingerNeedsReanchor = false
     }
 
     private fun handleTwoFingerMove(a: TouchPoint, b: TouchPoint, timeMs: Long, w: Float, h: Float) {
@@ -295,8 +304,12 @@ internal class SurfaceTouchController(
         val dy = midY - twoFingerLastMidY
 
         if (onViewportGesture != null) {
-            if (!twoFingerScrolled && abs(span - twoFingerStartSpan) >= localPinchTrigger) {
+            if (!twoFingerPinched && !twoFingerScrolled && abs(span - twoFingerStartSpan) >= localPinchTrigger) {
                 twoFingerPinched = true
+                twoFingerLastPinchSpan = span
+                twoFingerLastMidX = midX
+                twoFingerLastMidY = midY
+                return
             }
             if (twoFingerPinched) {
                 val scaleFactor = if (twoFingerLastPinchSpan > 1f) span / twoFingerLastPinchSpan else 1f
@@ -307,7 +320,7 @@ internal class SurfaceTouchController(
                 return
             }
             val totalPan = hypot((midX - twoFingerMidX).toDouble(), (midY - twoFingerMidY).toDouble()).toFloat()
-            if (mode == SurfaceInputMode.DIRECT && isZoomed() && totalPan >= twoFingerScrollSlop) {
+            if (mode == SurfaceInputMode.DIRECT && isZoomed() && (twoFingerScrolled || totalPan >= twoFingerScrollSlop)) {
                 twoFingerScrolled = true
                 if (abs(dx) >= 0.25f || abs(dy) >= 0.25f) {
                     onViewportGesture.invoke(1f, midX, midY, dx, dy)
@@ -325,7 +338,8 @@ internal class SurfaceTouchController(
             if (twoFingerPinched && abs(spanDelta) >= PINCH_STEP_PX && (timeMs - lastPinchEmitMs) >= PINCH_THROTTLE_MS) {
                 val pinchDy = if (spanDelta > 0f) 1f else -1f
                 if (mode == SurfaceInputMode.DIRECT) {
-                    emit(PointerEvent(PointerKind.PINCH, normX(midX, w), normY(midY, h), dy = pinchDy))
+                    val (nx, ny) = norm(midX, midY, w, h)
+                    emit(PointerEvent(PointerKind.PINCH, nx, ny, dy = pinchDy))
                 } else {
                     emit(atCursor(PointerKind.PINCH, dy = pinchDy))
                 }
@@ -341,11 +355,12 @@ internal class SurfaceTouchController(
         }
         if (twoFingerScrolled && (abs(dx) >= 0.5f || abs(dy) >= 0.5f)) {
             if (mode == SurfaceInputMode.DIRECT) {
+                val (nx, ny) = norm(midX, midY, w, h)
                 emit(
                     PointerEvent(
                         kind = PointerKind.SCROLL,
-                        xNorm = normX(midX, w),
-                        yNorm = normY(midY, h),
+                        xNorm = nx,
+                        yNorm = ny,
                         dx = dx * SCROLL_GAIN,
                         dy = dy * SCROLL_GAIN
                     )
@@ -364,10 +379,10 @@ internal class SurfaceTouchController(
         movedBeyondSlop = false
         twoFingerScrolled = false
         twoFingerPinched = false
+        twoFingerNeedsReanchor = false
     }
 
-    private fun normX(x: Float, w: Float): Float = coordMapper(x, lastY, w, lastH).first
-    private fun normY(y: Float, h: Float): Float = coordMapper(lastX, y, lastW, h).second
+    private fun norm(x: Float, y: Float, w: Float, h: Float): Pair<Float, Float> = coordMapper(x, y, w, h)
 
     // In TRACKPAD mode, (-1f, -1f) tells the host to act at the live Mac cursor without warping.
     private fun atCursor(kind: PointerKind, dx: Float = 0f, dy: Float = 0f): PointerEvent =

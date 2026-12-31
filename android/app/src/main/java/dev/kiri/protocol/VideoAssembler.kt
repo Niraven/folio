@@ -89,7 +89,8 @@ class VideoAssembler {
 
     fun accept(packet: MediaPacket): VideoFrame? {
         val seq = packet.frameSeq
-        if (hasDelivered && packet.layoutRev != deliveredLayoutRev) {
+        if (hasDelivered && packet.layoutRev < deliveredLayoutRev) return null
+        if (hasDelivered && packet.layoutRev > deliveredLayoutRev) {
             for (i in 0 until activeCount) buckets[i].clear()
             activeCount = 0
             hasDelivered = false
@@ -138,12 +139,16 @@ class VideoAssembler {
         } else {
             framesStarted++
             if (activeCount == MAX_PENDING) {
-                val evicted = buckets[0]
+                var minIdx = 0
+                for (i in 1 until MAX_PENDING) {
+                    if (buckets[i].seq - buckets[minIdx].seq < 0) minIdx = i
+                }
+                val evicted = buckets[minIdx]
                 evicted.clear()
-                buckets[0] = buckets[1]
-                buckets[1] = buckets[2]
-                buckets[2] = buckets[3]
-                buckets[3] = evicted
+                for (i in minIdx until MAX_PENDING - 1) {
+                    buckets[i] = buckets[i + 1]
+                }
+                buckets[MAX_PENDING - 1] = evicted
                 activeCount = MAX_PENDING - 1
                 lost++
             }

@@ -45,6 +45,8 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -86,10 +88,7 @@ data class SessionTelemetry(
     val macAccessibilityMissing: Boolean = false,
     val skydiveArming: Boolean = false,
     val hostCaps: HostCapabilities = HostCapabilities.DEFAULT_MACOS,
-    val pongReceived: Boolean = false,
-    val wanRttBucket: Boolean = false,
-    val wanConstrained: Boolean = false,
-    val lan120Bucket: Boolean = false
+    val pongReceived: Boolean = false
 )
 
 /** Serialized by the service; a double tap cancels a wait or is ignored just after firing. */
@@ -381,6 +380,10 @@ class KiriSessionService : Service() {
 
     private var playback: PcmPlayback? = null
     private var opusDecoder: OpusAudioDecoder? = null
+    private val opusExecutor = Executors.newSingleThreadExecutor {
+        Thread(it, "kiri-opus-decode").apply { isDaemon = true }
+    }
+    private val opusPending = AtomicInteger(0)
 
     @Synchronized
     fun setSystemAudio(enabled: Boolean): Boolean {
@@ -397,10 +400,13 @@ class KiriSessionService : Service() {
         _telemetry.update { it.copy(audioPlaying = true) }
         val rev = startup.rev
         scope.launch(writer) {
-            synchronized(this@KiriSessionService) {
+            val frame = synchronized(this@KiriSessionService) {
                 if (link === current && playback === player && startup.rev == rev && audioLayoutReady(telemetry.value)) {
-                    writeControlNow(current, systemAudioControl(true, rev, seqCounter.incrementAndGet()))
-                }
+                    systemAudioControl(true, rev, seqCounter.incrementAndGet())
+                } else null
+            }
+            if (frame != null) {
+                writeControlNow(current, frame)
             }
         }
         return true
@@ -408,14 +414,20 @@ class KiriSessionService : Service() {
 
     @Synchronized
     private fun disableSystemAudio(revision: Int = startup.rev) {
-        opusDecoder?.close()
+        val opus = opusDecoder
         opusDecoder = null
-        val player = playback ?: return
+        val player = playback
         playback = null
-        player.mute()
-        player.stop()
-        _telemetry.update { it.copy(audioPlaying = false) }
-        sendControl(systemAudioControl(false, revision, seqCounter.incrementAndGet()))
+        if (player == null && opus == null) return
+        if (player != null) {
+            _telemetry.update { it.copy(audioPlaying = false) }
+            sendControl(systemAudioControl(false, revision, seqCounter.incrementAndGet()))
+        }
+        scope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
+            player?.mute()
+            player?.stop()
+            opus?.close()
+        }
     }
 
     /**
@@ -867,11 +879,13 @@ class KiriSessionService : Service() {
             val state = telemetry.value
             if (!audioLayoutReady(state) || frame.layoutRev != state.activeLayoutRev) return
             frame.copy(seq = seqCounter.incrementAndGet())
-        } else if (frame.type == ControlType.WINDOW_LIST_REQ || frame.type == ControlType.BRING_WINDOW) {
+        } else if (frame.type == ControlType.WINDOW_LIST_REQ) {
             val wireSeq = seqCounter.incrementAndGet()
             windowResponseGate.requested(wireSeq, frame.seq)
             _windowSnapshot.value = null
             frame.copy(seq = wireSeq)
+        } else if (frame.type == ControlType.BRING_WINDOW || frame.type == ControlType.REQUEST_IDR) {
+            frame.copy(seq = seqCounter.incrementAndGet())
         } else frame
         scope.launch(writer) {
             val live = telemetry.value
@@ -996,27 +1010,11 @@ class KiriSessionService : Service() {
             it.copy(rttMs = smoothed.coerceAtLeast(0.1f))
         }
         val current = _telemetry.value
-        val smoothedRtt = _streamStats.value.rttMs
-        // Hysteresis prevents resolution oscillation around 30ms RTT: enter WAN at >32ms, exit at <22ms.
-        val nextWanRtt = when {
-            smoothedRtt > 32f -> true
-            smoothedRtt > 0f && smoothedRtt < 22f -> false
-            else -> current.wanRttBucket
-        }
-        // Hysteresis for 120 fps LAN bucket: enter at 0.1..10ms when unconstrained, exit at >16ms or constrained.
-        val nextLan120 = when {
-            current.wanConstrained || smoothedRtt > 16f -> false
-            smoothedRtt in 0.1f..10f -> true
-            else -> current.lan120Bucket
-        }
-        if (!current.pongReceived || current.macAccessibilityMissing != axMissing ||
-            current.wanRttBucket != nextWanRtt || current.lan120Bucket != nextLan120) {
+        if (!current.pongReceived || current.macAccessibilityMissing != axMissing) {
             _telemetry.update {
                 it.copy(
                     pongReceived = true,
-                    macAccessibilityMissing = axMissing,
-                    wanRttBucket = nextWanRtt,
-                    lan120Bucket = nextLan120
+                    macAccessibilityMissing = axMissing
                 )
             }
         }
@@ -1038,8 +1036,6 @@ class KiriSessionService : Service() {
         val dp = DatagramPacket(buf, buf.size)
         var lastLost = 0
         var lastLossIdrMs = 0L
-        val lossWindowMs = ArrayDeque<Long>()
-        var lastCleanSinceMs = System.nanoTime() / 1_000_000L
         while (scope.isActive && link === current) {
             try {
                 dp.length = buf.size
@@ -1052,19 +1048,49 @@ class KiriSessionService : Service() {
             }
             val pkt = MediaPacket.decode(buf, dp.length) ?: continue
             if (pkt.kind == MediaKind.AUDIO_DOWN) {
+                val isOpus = (pkt.flags and MediaFlags.OPUS) != 0
+                var player: PcmPlayback? = null
+                var dec: OpusAudioDecoder? = null
                 synchronized(this) {
                     if (link === current && acceptsSystemAudio(telemetry.value, pkt)) {
-                        val player = playback
-                        if (player != null) {
-                            if ((pkt.flags and MediaFlags.OPUS) != 0) {
-                                val dec = opusDecoder ?: OpusAudioDecoder().also { opusDecoder = it }
-                                dec.decode(pkt.payload, pkt.timestampUs) { pcmChunk, ts ->
-                                    player.submit(pcmChunk, ts)
-                                }
-                            } else {
-                                player.submit(pkt)
+                        val activePlayer = playback
+                        if (activePlayer != null) {
+                            player = activePlayer
+                            if (isOpus) {
+                                dec = opusDecoder ?: OpusAudioDecoder().also { opusDecoder = it }
                             }
                         }
+                    }
+                }
+                val activePlayer = player
+                if (activePlayer != null) {
+                    if (isOpus) {
+                        val activeDec = dec
+                        if (activeDec != null) {
+                            val payloadCopy = pkt.payload.copyOf()
+                            val ts = pkt.timestampUs
+                            if (opusPending.incrementAndGet() <= MAX_OPUS_PENDING) {
+                                try {
+                                    opusExecutor.execute {
+                                        try {
+                                            if (!activePlayer.isStopped) {
+                                                activeDec.decode(payloadCopy, ts) { pcmChunk, chunkTs ->
+                                                    activePlayer.submit(pcmChunk, chunkTs)
+                                                }
+                                            }
+                                        } finally {
+                                            opusPending.decrementAndGet()
+                                        }
+                                    }
+                                } catch (_: RejectedExecutionException) {
+                                    opusPending.decrementAndGet()
+                                }
+                            } else {
+                                opusPending.decrementAndGet()
+                            }
+                        }
+                    } else {
+                        activePlayer.submit(pkt)
                     }
                 }
                 continue
@@ -1079,14 +1105,6 @@ class KiriSessionService : Service() {
                 lastLost = assembler.lost
                 decoder?.invalidateUntilKeyframe()
                 val nowMs = System.nanoTime() / 1_000_000L
-                lastCleanSinceMs = nowMs
-                lossWindowMs.addLast(nowMs)
-                while (lossWindowMs.isNotEmpty() && nowMs - lossWindowMs.first() > LOSS_WINDOW_MS) {
-                    lossWindowMs.removeFirst()
-                }
-                if (lossWindowMs.size >= LOSS_BURST_THRESHOLD && !_telemetry.value.wanConstrained) {
-                    _telemetry.update { it.copy(wanConstrained = true, lan120Bucket = false) }
-                }
                 val cooldownMs = StreamAdaptation.lossIdrCooldownMs(_streamStats.value.rttMs)
                 if (nowMs - lastLossIdrMs >= cooldownMs) {
                     lastLossIdrMs = nowMs
@@ -1094,12 +1112,6 @@ class KiriSessionService : Service() {
                 }
             }
             if (frame == null) continue
-            val nowCleanMs = System.nanoTime() / 1_000_000L
-            if (_telemetry.value.wanConstrained && !_telemetry.value.wanRttBucket &&
-                nowCleanMs - lastCleanSinceMs >= CLEAN_RECOVERY_MS) {
-                val rtt = _streamStats.value.rttMs
-                _telemetry.update { it.copy(wanConstrained = false, lan120Bucket = rtt in 0.1f..10f) }
-            }
             current.assembled.incrementAndGet()
             synchronized(this) {
                 if (link !== current) return
@@ -1243,11 +1255,13 @@ class KiriSessionService : Service() {
             _streamStats.update { it.copy(rttMs = 0f) }
         }
 
-        val start = frameWindowStartNs.get()
-        if (start != 0L && now - start > FPS_IDLE_AFTER_NS) {
-            framesInWindow.set(0)
-            frameWindowStartNs.set(now)
-            if (_streamStats.value.fps != 0) _streamStats.update { it.copy(fps = 0) }
+        synchronized(this) {
+            val start = frameWindowStartNs.get()
+            if (start != 0L && now - start > FPS_IDLE_AFTER_NS) {
+                framesInWindow.set(0)
+                frameWindowStartNs.set(now)
+                if (_streamStats.value.fps != 0) _streamStats.update { it.copy(fps = 0) }
+            }
         }
     }
 
@@ -1321,6 +1335,7 @@ class KiriSessionService : Service() {
     override fun onDestroy() {
         disconnect()
         scope.cancel()
+        opusExecutor.shutdownNow()
         videoThread.quitSafely()
         super.onDestroy()
     }
@@ -1345,9 +1360,7 @@ class KiriSessionService : Service() {
         const val HEARTBEAT_INTERVAL_MS = 200L // matches host 500ms watchdog budget
         const val FPS_IDLE_AFTER_NS = 1_500_000_000L
         const val MAX_CLIPBOARD_BYTES = 65_536
-        const val LOSS_WINDOW_MS = 5_000L
-        const val LOSS_BURST_THRESHOLD = 3
-        const val CLEAN_RECOVERY_MS = 15_000L
+        const val MAX_OPUS_PENDING = 8
         const val STREAM_FEEDBACK_INTERVAL_MS = 300L
     }
 }

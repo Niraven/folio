@@ -183,7 +183,7 @@ public final class TransportServer: @unchecked Sendable {
                     self.udpBurstSize = 4
                     hostLog("[KiriHost] Feedback UDP pacing stepped down to 4 pkts/ms (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
                 }
-            } else if lossPermille == 0 && rttMs <= 15 {
+            } else if lossPermille == 0 && rttMs > 0 && rttMs <= 15 {
                 if self.udpBurstSize < 10 {
                     self.udpBurstSize = 10
                     hostLog("[KiriHost] Feedback UDP pacing raised to 10 pkts/ms (clean LAN rtt=\(rttMs)ms)")
@@ -244,6 +244,7 @@ public final class TransportServer: @unchecked Sendable {
     private func disconnect() {
         _ = inputEpoch.wrappingAdd(1, ordering: .releasing)
         disableSystemAudio()
+        layoutRevision = 0
         layoutReady = false
         micSink.stop()
         activeUdpConn?.cancel()

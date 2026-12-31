@@ -133,4 +133,21 @@ class VideoStartupTest {
         startup.disconnect()
         assertFalse(startup.shouldRecreate(2000))
     }
+
+    @Test fun exhaustedStartupWaitsFiveSecondsBeforeRecreate() {
+        startup.measure(fold)
+        startup.connect()
+        var exhaustedAt: Long? = null
+        for (time in 0L..10_000L step 200) {
+            startup.poll(time, 0)
+            if (startup.exhausted && exhaustedAt == null) {
+                exhaustedAt = time
+                break
+            }
+        }
+        val t = checkNotNull(exhaustedAt)
+        assertFalse(startup.shouldRecreate(t + 200L))
+        assertFalse(startup.shouldRecreate(t + 4_999L))
+        assertTrue(startup.shouldRecreate(t + 5_000L))
+    }
 }

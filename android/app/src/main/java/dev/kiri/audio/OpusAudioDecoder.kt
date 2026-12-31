@@ -112,12 +112,13 @@ object OpusCsd {
  * Decodes incoming 48 kHz mono Opus `AUDIO_DOWN` packets via Android's built-in
  * `MediaCodec` (`audio/opus`) into PCM16 chunks sized for [PcmPlayback].
  *
- * Confine all calls to the owning service lock / UDP receive thread.
+ * Thread-safe across a dedicated decode executor and asynchronous [close].
  */
 class OpusAudioDecoder : AutoCloseable {
+    private val lock = Any()
     private var codec: MediaCodec? = null
     private var failed = false
-    private var closed = false
+    @Volatile private var closed = false
     private var lastOutputTimestampUs: Long = Long.MIN_VALUE
 
     fun decode(
@@ -126,59 +127,75 @@ class OpusAudioDecoder : AutoCloseable {
         onPcmChunk: (ByteArray, Long) -> Unit
     ) {
         if (closed || opusPayload.isEmpty()) return
-        val decoder = ensureCodec() ?: return
-        try {
-            val inputIndex = decoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (inputIndex >= 0) {
-                val inputBuffer = decoder.getInputBuffer(inputIndex)
-                if (inputBuffer != null && inputBuffer.capacity() >= opusPayload.size) {
-                    inputBuffer.clear()
-                    inputBuffer.put(opusPayload)
-                    decoder.queueInputBuffer(inputIndex, 0, opusPayload.size, timestampUs, 0)
-                } else {
-                    decoder.queueInputBuffer(inputIndex, 0, 0, timestampUs, 0)
-                }
-            }
-
-            val info = MediaCodec.BufferInfo()
-            var drainedAny = false
-            while (true) {
-                val timeoutUs = if (drainedAny) 0L else FIRST_OUTPUT_TIMEOUT_US
-                val outputIndex = decoder.dequeueOutputBuffer(info, timeoutUs)
-                if (outputIndex >= 0) {
-                    try {
-                        val outBuf = decoder.getOutputBuffer(outputIndex)
-                        if (outBuf != null && info.size > 0) {
-                            val pcm = ByteArray(info.size)
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            outBuf.get(pcm)
-                            val baseTs = if (info.presentationTimeUs > 0L) info.presentationTimeUs else timestampUs
-                            lastOutputTimestampUs = OpusCsd.emitPcmChunks(
-                                pcm = pcm,
-                                length = info.size,
-                                baseTimestampUs = baseTs,
-                                lastTimestampUs = lastOutputTimestampUs,
-                                onPcmChunk = onPcmChunk
-                            )
-                        }
-                    } finally {
-                        decoder.releaseOutputBuffer(outputIndex, false)
+        synchronized(lock) {
+            if (closed) return
+            val decoder = ensureCodec() ?: return
+            try {
+                val inputIndex = decoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                if (inputIndex >= 0) {
+                    val inputBuffer = decoder.getInputBuffer(inputIndex)
+                    if (inputBuffer != null && inputBuffer.capacity() >= opusPayload.size) {
+                        inputBuffer.clear()
+                        inputBuffer.put(opusPayload)
+                        decoder.queueInputBuffer(inputIndex, 0, opusPayload.size, timestampUs, 0)
+                    } else {
+                        decoder.queueInputBuffer(inputIndex, 0, 0, timestampUs, 0)
                     }
-                    drainedAny = true
-                } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    continue
-                } else {
-                    break
                 }
+
+                val info = MediaCodec.BufferInfo()
+                var drainedAny = false
+                while (true) {
+                    val timeoutUs = if (drainedAny) 0L else FIRST_OUTPUT_TIMEOUT_US
+                    val outputIndex = decoder.dequeueOutputBuffer(info, timeoutUs)
+                    if (outputIndex >= 0) {
+                        try {
+                            val outBuf = decoder.getOutputBuffer(outputIndex)
+                            if (outBuf != null && info.size > 0) {
+                                val pcm = ByteArray(info.size)
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                outBuf.get(pcm)
+                                val baseTs = if (info.presentationTimeUs > 0L) info.presentationTimeUs else timestampUs
+                                lastOutputTimestampUs = OpusCsd.emitPcmChunks(
+                                    pcm = pcm,
+                                    length = info.size,
+                                    baseTimestampUs = baseTs,
+                                    lastTimestampUs = lastOutputTimestampUs,
+                                    onPcmChunk = onPcmChunk
+                                )
+                            }
+                        } finally {
+                            decoder.releaseOutputBuffer(outputIndex, false)
+                        }
+                        drainedAny = true
+                    } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Opus decode failed; resetting decoder", t)
+                resetLocked()
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Opus decode failed; resetting decoder", t)
-            reset()
         }
     }
 
     fun reset() {
+        synchronized(lock) {
+            resetLocked()
+        }
+    }
+
+    override fun close() {
+        closed = true
+        synchronized(lock) {
+            resetLocked()
+        }
+    }
+
+    private fun resetLocked() {
         val current = codec
         codec = null
         failed = false
@@ -187,11 +204,6 @@ class OpusAudioDecoder : AutoCloseable {
             runCatching { current.stop() }
             runCatching { current.release() }
         }
-    }
-
-    override fun close() {
-        closed = true
-        reset()
     }
 
     private fun ensureCodec(): MediaCodec? {

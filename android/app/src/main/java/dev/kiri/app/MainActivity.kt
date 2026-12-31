@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
     private var scanMessage by mutableStateOf<String?>(null)
     private var scanning by mutableStateOf(false)
     private var addMachineOpen by mutableStateOf(false)
+    private var localOverlayInputOpen by mutableStateOf(false)
     private var addMachineScanning by mutableStateOf(false)
     private var streamQualityMode by mutableStateOf(StreamQualityMode.AUTO)
     private var pendingSharedText: String? = null
@@ -321,6 +322,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun initialCapsFor(host: String): HostCapabilities =
+        savedHosts.firstOrNull { it.ip == host }
+            ?.let { HostCapabilities.fromOsHint(it.osHint, it.name) }
+            ?: HostCapabilities.DEFAULT_MACOS
+
     /**
      * Send one explicit connect attempt and arm a fresh
      * bounded retry budget behind it. The attempt itself is immediate; only retries wait.
@@ -335,12 +341,9 @@ class MainActivity : ComponentActivity() {
         lastSyncedClipboard = null
         activeHost = host
         hostRegistry.selectHost(host)
-        val initialCaps = savedHosts.firstOrNull { it.ip == host }
-            ?.let { HostCapabilities.fromOsHint(it.osHint, it.name) }
-            ?: HostCapabilities.DEFAULT_MACOS
         reconnectWindow.open(nowMs())
         reconnecting = false
-        svc.connect(host, initialCaps)
+        svc.connect(host, initialCapsFor(host))
     }
 
     /** Switch to a saved host in 1 tap (from ConnectPanel or mid-session Controls dropdown). */
@@ -457,7 +460,7 @@ class MainActivity : ComponentActivity() {
                     if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                         reconnectWindow.delayMs(nowMs()) == null) break
                     reconnectWindow.onRetryFired()
-                    svc.connect(host)
+                    svc.connect(host, initialCapsFor(host))
                     publishReconnecting(svc.telemetry.value)
                     // Let this attempt settle (3 s TCP timeout at worst) before the next slot.
                     withTimeoutOrNull(ATTEMPT_SETTLE_TIMEOUT_MS) { svc.telemetry.first { !it.connecting } }
@@ -693,7 +696,9 @@ class MainActivity : ComponentActivity() {
             val svc = (binder as KiriSessionService.LocalBinder).getService()
             session = svc
             svc.onControlFrame = { frame ->
-                if (frame.type == ControlType.WINDOW_LIST_RESP) inbound = frame
+                if (frame.type == ControlType.WINDOW_LIST_RESP) {
+                    runOnUiThread { if (!isDestroyed) inbound = frame }
+                }
             }
             svc.onClipboardFromMac = { text ->
                 runOnUiThread {
@@ -853,7 +858,8 @@ class MainActivity : ComponentActivity() {
                         streamQualityMode = streamQualityMode,
                         onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
                         onPasteToMac = ::pastePhoneToMac,
-                        onCopyFromMac = ::copyFromMac
+                        onCopyFromMac = ::copyFromMac,
+                        onLocalOverlayInputOpenChange = { localOverlayInputOpen = it }
                     )
 
                     AddMachineSheet(
@@ -876,7 +882,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (telemetry.connected && telemetry.renderedFrames > 0L && !addMachineOpen &&
+        if (telemetry.connected && telemetry.renderedFrames > 0L && !addMachineOpen && !localOverlayInputOpen &&
             event.deviceId > 0 && !event.isSystem
         ) {
             val action = event.action
@@ -1002,13 +1008,17 @@ private fun FolioRootScreen(
     onToggleStreamQuality: () -> Unit,
     onEsc: () -> Unit,
     onPasteToMac: () -> Unit,
-    onCopyFromMac: () -> Unit
+    onCopyFromMac: () -> Unit,
+    onLocalOverlayInputOpenChange: (Boolean) -> Unit
 ) {
     val colors = KiriTheme.colors
     var windowY by remember { mutableIntStateOf(0) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     var windowsOpen by remember(telemetry.connected) { mutableStateOf(false) }
     var keyboardOpen by remember(telemetry.connected) { mutableStateOf(false) }
+    LaunchedEffect(windowsOpen, keyboardOpen) {
+        onLocalOverlayInputOpenChange(windowsOpen || keyboardOpen)
+    }
     var inputMode by rememberSaveable { mutableStateOf(SurfaceInputMode.TRACKPAD) }
     var mirror by rememberSaveable { mutableStateOf(true) }
     var zoom by remember { mutableStateOf(ViewportTransform.Identity) }
@@ -1112,6 +1122,8 @@ private fun FolioRootScreen(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
+                            .statusBarsPadding()
+                            .displayCutoutPadding()
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1129,6 +1141,36 @@ private fun FolioRootScreen(
                                 micRoute = telemetry.micRoute,
                                 skydiveArming = telemetry.skydiveArming
                             )
+                        }
+                        AnimatedVisibility(
+                            visible = telemetry.videoStalled && telemetry.renderedFrames > 0L,
+                            enter = fadeIn(tween(140, easing = KiriTheme.motion.enter)),
+                            exit = fadeOut(tween(140, easing = KiriTheme.motion.exit))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(KiriTheme.shapes.capsule)
+                                    .background(Color(0xFF0A0D14).copy(alpha = 0.90f))
+                                    .border(1.dp, colors.arm.copy(alpha = 0.45f), KiriTheme.shapes.capsule)
+                                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.arm)
+                                )
+                                Text(
+                                    "Recovering video…",
+                                    style = KiriTheme.type.body,
+                                    color = colors.ink
+                                )
+                                TextButton(onClick = onRetry) {
+                                    Text("Retry", color = colors.cobalt)
+                                }
+                            }
                         }
                         if (showAxBanner || micMessage != null) {
                             Column(
@@ -1204,42 +1246,13 @@ private fun FolioRootScreen(
                             onRetry = onRetry
                         )
                     }
-                    AnimatedVisibility(
-                        visible = telemetry.videoStalled && telemetry.renderedFrames > 0L,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 14.dp),
-                        enter = fadeIn(tween(140, easing = KiriTheme.motion.enter)),
-                        exit = fadeOut(tween(140, easing = KiriTheme.motion.exit))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(KiriTheme.shapes.capsule)
-                                .background(Color(0xFF0A0D14).copy(alpha = 0.90f))
-                                .border(1.dp, colors.arm.copy(alpha = 0.45f), KiriTheme.shapes.capsule)
-                                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.arm)
-                            )
-                            Text(
-                                "Recovering video…",
-                                style = KiriTheme.type.body,
-                                color = colors.ink
-                            )
-                            TextButton(onClick = onRetry) {
-                                Text("Retry", color = colors.cobalt)
-                            }
-                        }
-                    }
                     if (!keyboardOpen) {
                         SessionControls(
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .navigationBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(16.dp),
                             hostName = resolvedHostName,
                             hostCaps = telemetry.hostCaps,
                             savedHosts = savedHosts,
@@ -1610,93 +1623,95 @@ private fun ConnectPanel(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     for (saved in savedHosts) {
-                        val isSelected = saved.ip == host
-                        val isOnline = hostReachability[saved.ip] == true
-                        val canRemove = savedHosts.size > 1 || !isSelected
-                        val interaction = remember { MutableInteractionSource() }
-                        val pressed by interaction.collectIsPressedAsState()
-                        val pressScale by animateFloatAsState(
-                            if (pressed) 0.96f else 1f,
-                            spring(dampingRatio = 0.62f, stiffness = 520f),
-                            label = "HostChipPress"
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 42.dp)
-                                .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    when {
-                                        pressed -> colors.elevated
-                                        isSelected -> colors.cobalt.copy(alpha = 0.20f)
-                                        else -> colors.elevated.copy(alpha = 0.72f)
-                                    }
-                                )
-                                .border(
-                                    1.dp,
-                                    if (isSelected) colors.cobalt.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f),
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .clickable(
-                                    interactionSource = interaction,
-                                    indication = null,
-                                    enabled = canConnect && !scanning,
-                                    role = Role.Button
-                                ) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                    keyboard?.hide()
-                                    focus.clearFocus()
-                                    onSelectHost(saved)
-                                }
-                                .padding(start = 12.dp, end = if (canRemove) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
-                                    .border(1.dp, if (isOnline) colors.live else colors.inkFaint, CircleShape)
+                        key(saved.ip) {
+                            val isSelected = saved.ip == host
+                            val isOnline = hostReachability[saved.ip] == true
+                            val canRemove = savedHosts.size > 1 || !isSelected
+                            val interaction = remember { MutableInteractionSource() }
+                            val pressed by interaction.collectIsPressedAsState()
+                            val pressScale by animateFloatAsState(
+                                if (pressed) 0.96f else 1f,
+                                spring(dampingRatio = 0.62f, stiffness = 520f),
+                                label = "HostChipPress"
                             )
-                            Text(
-                                text = saved.name,
-                                style = KiriTheme.type.body.copy(
-                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                ),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Box(
-                                Modifier
-                                    .clip(KiriTheme.shapes.capsule)
-                                    .background(colors.surface.copy(alpha = 0.7f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.10f), KiriTheme.shapes.capsule)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = saved.osLabel,
-                                    style = KiriTheme.type.numericTiny,
-                                    color = colors.inkDim,
-                                    maxLines = 1
-                                )
-                            }
-                            if (canRemove) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .clickable(role = Role.Button) {
-                                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                            onRemoveHost(saved)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 42.dp)
+                                    .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        when {
+                                            pressed -> colors.elevated
+                                            isSelected -> colors.cobalt.copy(alpha = 0.20f)
+                                            else -> colors.elevated.copy(alpha = 0.72f)
                                         }
-                                        .semantics { contentDescription = "Remove ${saved.name}" },
-                                    contentAlignment = Alignment.Center
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) colors.cobalt.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f),
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable(
+                                        interactionSource = interaction,
+                                        indication = null,
+                                        enabled = canConnect && !scanning,
+                                        role = Role.Button
+                                    ) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                        keyboard?.hide()
+                                        focus.clearFocus()
+                                        onSelectHost(saved)
+                                    }
+                                    .padding(start = 12.dp, end = if (canRemove) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isOnline) colors.live else colors.inkFaint.copy(alpha = 0.35f))
+                                        .border(1.dp, if (isOnline) colors.live else colors.inkFaint, CircleShape)
+                                )
+                                Text(
+                                    text = saved.name,
+                                    style = KiriTheme.type.body.copy(
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Box(
+                                    Modifier
+                                        .clip(KiriTheme.shapes.capsule)
+                                        .background(colors.surface.copy(alpha = 0.7f))
+                                        .border(1.dp, Color.White.copy(alpha = 0.10f), KiriTheme.shapes.capsule)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
                                 ) {
-                                    Text("×", style = KiriTheme.type.body, color = colors.inkFaint)
+                                    Text(
+                                        text = saved.osLabel,
+                                        style = KiriTheme.type.numericTiny,
+                                        color = colors.inkDim,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (canRemove) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .clickable(role = Role.Button) {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                onRemoveHost(saved)
+                                            }
+                                            .semantics { contentDescription = "Remove ${saved.name}" },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("×", style = KiriTheme.type.body, color = colors.inkFaint)
+                                    }
                                 }
                             }
                         }

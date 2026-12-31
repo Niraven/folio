@@ -325,4 +325,58 @@ class VideoAssemblerTest {
         assertEquals(0, assembler.lost)
         assertArrayEquals(frame, delivered.bytes)
     }
+
+    @Test fun staleLayoutRevPacketIsDroppedWithoutClearingPendingBuckets() {
+        val assembler = VideoAssembler()
+        val rev2Frame0 = ByteArray(2800) { (it * 3 + 1).toByte() }
+        val rev2Frame1 = ByteArray(2800) { (it * 5 + 2).toByte() }
+        val staleRev1Frame = ByteArray(2800) { (it * 7 + 3).toByte() }
+
+        val rev2Pkts0 = KiriFec.sliceFrame(rev2Frame0, MediaFlags.HEVC, layoutRev = 2, frameSeq = 10, timestampUs = 1000L, includeParity = true)
+        val delivered0 = rev2Pkts0.mapNotNull(assembler::accept).single()
+        assertEquals(2, delivered0.rev)
+        assertEquals(10, delivered0.seq)
+
+        // Start assembling frame 11 on layoutRev 2.
+        val rev2Pkts1 = KiriFec.sliceFrame(rev2Frame1, MediaFlags.HEVC, layoutRev = 2, frameSeq = 11, timestampUs = 2000L, includeParity = true)
+        assertNull(assembler.accept(rev2Pkts1[0]))
+
+        // Late packet from older layoutRev 1 arrives; must be dropped without wiping rev 2 pending bucket.
+        val staleRev1Pkts = KiriFec.sliceFrame(staleRev1Frame, MediaFlags.HEVC, layoutRev = 1, frameSeq = 999, timestampUs = 500L, includeParity = true)
+        for (pkt in staleRev1Pkts) {
+            assertNull(assembler.accept(pkt))
+        }
+
+        // Remaining slices of rev 2 frame 11 must still complete cleanly.
+        assertNull(assembler.accept(rev2Pkts1[1]))
+        val delivered1 = assembler.accept(rev2Pkts1[2])
+        assertNotNull(delivered1)
+        assertEquals(2, delivered1!!.rev)
+        assertEquals(11, delivered1.seq)
+        assertArrayEquals(rev2Frame1, delivered1.bytes)
+        assertEquals(0, assembler.lost)
+    }
+
+    @Test fun pendingOverflowEvictsLowestSeqNotOldestInserted() {
+        val assembler = VideoAssembler()
+        val frames = listOf(10, 8, 12, 9, 11).associateWith { seq ->
+            val payload = ByteArray(3000) { (it + seq).toByte() }
+            payload to KiriFec.sliceFrame(payload, MediaFlags.HEVC, 1, seq, seq * 1000L, true)
+        }
+        // Insert first slice out of order: 10, 8, 12, 9 (fills 4 buckets), then 11 must evict seq 8 (lowest seq), not seq 10.
+        for (seq in listOf(10, 8, 12, 9, 11)) {
+            assertNull(assembler.accept(frames.getValue(seq).second[0]))
+        }
+        assertEquals(1, assembler.lost)
+
+        // seq 10 (oldest inserted, but not lowest seq) must still be present and complete cleanly.
+        val (f10, p10) = frames.getValue(10)
+        assertNull(assembler.accept(p10[1]))
+        val delivered10 = assembler.accept(p10[2])
+        assertNotNull(delivered10)
+        assertEquals(10, delivered10!!.seq)
+        assertArrayEquals(f10, delivered10.bytes)
+        // Delivering seq 10 prunes lower seq 9 as lost (seq 8 was already evicted).
+        assertEquals(2, assembler.lost)
+    }
 }
