@@ -7,11 +7,12 @@ import kotlin.math.roundToInt
 /**
  * User-selectable stream quality preset.
  *
- * - [AUTO]: Full native viewport resolution on low-RTT LAN, automatically stepping down
- *   capture resolution (still at 60 fps) over WAN or packet loss so keyframes stay compact
- *   and never trigger incomplete-frame stalls.
- * - [CRISP]: Always full native viewport resolution at 60 fps.
- * - [SMOOTH]: Caps long edge to 1440 px at 60 fps for minimal keyframe bursts on mobile/WAN.
+ * Intentionally deterministic per viewport so network jitter never triggers mid-session
+ * `RESIZE_DISPLAY` decoder/capture restarts; host-side AIMD bitrate and pacing adapt in-place.
+ *
+ * - [AUTO]: Balanced 1920 px max long edge at 60 fps — crisp on Fold with compact keyframes.
+ * - [CRISP]: Full native viewport resolution at 60 fps for LAN text clarity.
+ * - [SMOOTH]: 1440 px max long edge at 60 fps for weak cellular/hotel Wi-Fi.
  */
 enum class StreamQualityMode(val id: String, val label: String) {
     AUTO("auto", "Auto"),
@@ -31,18 +32,15 @@ enum class StreamQualityMode(val id: String, val label: String) {
 }
 
 /**
- * Pure adaptive sizing and IDR-cooldown helpers (unit-tested on the JVM).
+ * Pure sizing and IDR-cooldown helpers (unit-tested on the JVM).
  */
 object StreamAdaptation {
-    /** RTT above which AUTO mode treats the link as WAN and caps capture long edge. */
-    const val WAN_RTT_THRESHOLD_MS = 30f
-    const val AUTO_WAN_MAX_LONG_EDGE = 1600
-    const val AUTO_CONSTRAINED_MAX_LONG_EDGE = 1280
+    const val AUTO_MAX_LONG_EDGE = 1920
     const val SMOOTH_MAX_LONG_EDGE = 1440
 
     /**
-     * Compute the effective [ResizeRequest] for the given viewport and network conditions.
-     * Preserves aspect ratio and always returns even pixel dimensions >= 64.
+     * Compute the effective [ResizeRequest] for the given viewport and preset.
+     * Preserves aspect ratio and always returns even pixel dimensions >= 64 at 60 fps.
      */
     fun effectiveResizeRequest(
         viewportWidth: Int,
@@ -50,30 +48,23 @@ object StreamAdaptation {
         scaleX100: Int,
         posture: FoldPosture,
         mirror: Boolean,
-        mode: StreamQualityMode,
-        rttMs: Float,
-        wanConstrained: Boolean
+        mode: StreamQualityMode
     ): ResizeRequest {
         val rawW = (viewportWidth and -2).coerceAtLeast(64)
         val rawH = (viewportHeight and -2).coerceAtLeast(64)
         val maxLongEdge = when (mode) {
             StreamQualityMode.CRISP -> Int.MAX_VALUE
+            StreamQualityMode.AUTO -> AUTO_MAX_LONG_EDGE
             StreamQualityMode.SMOOTH -> SMOOTH_MAX_LONG_EDGE
-            StreamQualityMode.AUTO -> when {
-                wanConstrained -> AUTO_CONSTRAINED_MAX_LONG_EDGE
-                rttMs > WAN_RTT_THRESHOLD_MS -> AUTO_WAN_MAX_LONG_EDGE
-                else -> Int.MAX_VALUE
-            }
         }
-        val targetFps = if (mode != StreamQualityMode.SMOOTH && !wanConstrained && rttMs in 0.1f..12f) 120 else 60
         val longEdge = maxOf(rawW, rawH)
         if (longEdge <= maxLongEdge) {
-            return ResizeRequest(rawW, rawH, scaleX100, targetFps, posture, mirror = mirror)
+            return ResizeRequest(rawW, rawH, scaleX100, 60, posture, mirror = mirror)
         }
         val factor = maxLongEdge.toDouble() / longEdge.toDouble()
         val scaledW = ((rawW * factor).roundToInt() and -2).coerceAtLeast(64)
         val scaledH = ((rawH * factor).roundToInt() and -2).coerceAtLeast(64)
-        return ResizeRequest(scaledW, scaledH, scaleX100, targetFps, posture, mirror = mirror)
+        return ResizeRequest(scaledW, scaledH, scaleX100, 60, posture, mirror = mirror)
     }
 
     /**

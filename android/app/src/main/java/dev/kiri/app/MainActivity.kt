@@ -165,7 +165,6 @@ class MainActivity : ComponentActivity() {
     private var addMachineOpen by mutableStateOf(false)
     private var addMachineScanning by mutableStateOf(false)
     private var streamQualityMode by mutableStateOf(StreamQualityMode.AUTO)
-    private var localCursorEnabled by mutableStateOf(true)
     private var pendingSharedText: String? = null
     /** Only an explicit Connect or an already active session can arm retries. */
     private var activeHost by mutableStateOf<String?>(null)
@@ -736,7 +735,6 @@ class MainActivity : ComponentActivity() {
         savedHosts = hostRegistry.loadHosts()
         hostDraft = hostRegistry.activeHostIp(BuildConfig.MAC_IP)
         streamQualityMode = StreamQualityMode.fromId(pairingPrefs.getString("stream_quality_mode", null))
-        localCursorEnabled = pairingPrefs.getBoolean("local_cursor_enabled", true)
         handleShareIntent(intent)
         applyImmersiveMode()
         val intent = Intent(this, KiriSessionService::class.java)
@@ -853,11 +851,6 @@ class MainActivity : ComponentActivity() {
                             showClipboardToast("Stream quality: ${next.label}")
                         },
                         streamQualityMode = streamQualityMode,
-                        localCursorEnabled = localCursorEnabled,
-                        onToggleLocalCursor = {
-                            localCursorEnabled = !localCursorEnabled
-                            pairingPrefs.edit().putBoolean("local_cursor_enabled", localCursorEnabled).apply()
-                        },
                         onEsc = { sendMacShortcut(DeckKeycode.ESC, DeckModifier.NONE) },
                         onPasteToMac = ::pastePhoneToMac,
                         onCopyFromMac = ::copyFromMac
@@ -1007,8 +1000,6 @@ private fun FolioRootScreen(
     onAppSwitch: () -> Unit,
     streamQualityMode: StreamQualityMode,
     onToggleStreamQuality: () -> Unit,
-    localCursorEnabled: Boolean,
-    onToggleLocalCursor: () -> Unit,
     onEsc: () -> Unit,
     onPasteToMac: () -> Unit,
     onCopyFromMac: () -> Unit
@@ -1068,24 +1059,12 @@ private fun FolioRootScreen(
     var axBannerDismissed by remember(telemetry.connected, telemetry.macAccessibilityMissing) { mutableStateOf(false) }
 
     LaunchedEffect(inbound) { inbound?.let(switcher::onControlFrame) }
-    LaunchedEffect(
-        viewport,
-        posture,
-        scale,
-        mirror,
-        streamQualityMode,
-        telemetry.wanRttBucket,
-        telemetry.lan120Bucket,
-        telemetry.wanConstrained
-    ) {
+    LaunchedEffect(viewport, posture, scale, mirror, streamQualityMode) {
         if (viewport.width >= 64 && viewport.height >= 64) {
             // IME and fold animations report intermediate sizes on every frame.
+            // Never tie RESIZE_DISPLAY to live RTT/loss buckets — mid-session resizes tear down
+            // MediaCodec and restart host capture; host-side AIMD handles network shifts in-place.
             delay(180L)
-            val effectiveRtt = when {
-                telemetry.wanRttBucket -> StreamAdaptation.WAN_RTT_THRESHOLD_MS + 10f
-                telemetry.lan120Bucket -> 5f
-                else -> 20f
-            }
             onViewport(
                 StreamAdaptation.effectiveResizeRequest(
                     viewportWidth = viewport.width,
@@ -1093,9 +1072,7 @@ private fun FolioRootScreen(
                     scaleX100 = scale,
                     posture = posture,
                     mirror = mirror,
-                    mode = streamQualityMode,
-                    rttMs = effectiveRtt,
-                    wanConstrained = telemetry.wanConstrained
+                    mode = streamQualityMode
                 )
             )
         }
@@ -1116,7 +1093,6 @@ private fun FolioRootScreen(
                     zoom = zoom,
                     onZoomChange = { zoom = it },
                     inputMode = inputMode,
-                    localCursorActive = inputMode == SurfaceInputMode.TRACKPAD && localCursorEnabled && ready,
                     onSurface = onSurface,
                     onDestroyed = onDestroyed,
                     onPointer = onPointer
@@ -1306,8 +1282,6 @@ private fun FolioRootScreen(
                                     SurfaceInputMode.DIRECT
                                 }
                             },
-                            localCursorEnabled = localCursorEnabled,
-                            onToggleLocalCursor = onToggleLocalCursor,
                             onMic = onMic,
                             onSkydive = onSkydive,
                             onVoiceVoxtype = onVoiceVoxtype,
@@ -1390,7 +1364,6 @@ private fun MacSurface(
     zoom: ViewportTransform,
     onZoomChange: (ViewportTransform) -> Unit,
     inputMode: SurfaceInputMode,
-    localCursorActive: Boolean,
     onSurface: (android.view.Surface) -> Unit,
     onDestroyed: (android.view.Surface) -> Unit,
     onPointer: (PointerEvent) -> Unit
@@ -1400,7 +1373,6 @@ private fun MacSurface(
     val latestOnZoomChange by rememberUpdatedState(onZoomChange)
     val latestViewport by rememberUpdatedState(viewport)
     val latestFitSize by rememberUpdatedState(fitSize)
-    val localCursorState = remember { LocalCursorState() }
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     val touchController = remember(density) {
         SurfaceTouchController(
@@ -1431,8 +1403,7 @@ private fun MacSurface(
                     )
                 )
             },
-            density = density,
-            onLocalCursorMove = { nx, ny -> localCursorState.onMove(nx, ny) }
+            density = density
         )
     }
     val latestTouchController by rememberUpdatedState(touchController)
@@ -1496,13 +1467,6 @@ private fun MacSurface(
                 touchCue?.let { drawCircle(cueColor, radius = 7.dp.toPx(), center = it, alpha = 0.4f) }
             }
         }
-        LocalCursorOverlay(
-            state = localCursorState,
-            enabled = localCursorActive,
-            fitSize = fitSize,
-            zoom = zoom,
-            modifier = Modifier.matchParentSize()
-        )
     }
 }
 
