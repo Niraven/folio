@@ -188,7 +188,7 @@ public final class TransportServer: @unchecked Sendable {
                 }
             } else if lossPermille >= 20 || rttMs >= 35 {
                 self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
-                if self.udpBurstSize != 8 {
+                if self.udpBurstSize > 8 {
                     self.udpBurstSize = 8
                     hostLog("[KiriHost] Feedback UDP pacing stepped down to 8 pkts/burst (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
                 }
