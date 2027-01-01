@@ -342,7 +342,7 @@ public final class CaptureEncodePipeline: NSObject, SCStreamOutput, SCStreamDele
         let peakBytesPerSec = max(250_000, Int(Double(bitrateBps) / 8.0 * 1.35))
         let limits: [NSNumber] = [NSNumber(value: peakBytesPerSec), NSNumber(value: 1.0)]
         VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
-        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 5))
         if useHEVC {
             VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
         } else {

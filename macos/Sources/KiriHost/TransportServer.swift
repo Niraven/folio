@@ -30,7 +30,7 @@ public final class TransportServer: @unchecked Sendable {
     private var audioSeq: UInt32 = 0
     private let audioAdmission = NSLock()
     private var audioPending = 0
-    private var udpBurstSize = 8
+    private var udpBurstSize = 32
     private var lastPacingDropUs: UInt64 = 0
     var onSystemAudioEnable: (@Sendable (Bool, UInt64) -> Void)?
 
@@ -167,9 +167,12 @@ public final class TransportServer: @unchecked Sendable {
     func notePacketLoss() {
         queue.async {
             self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
-            if self.udpBurstSize != 4 {
+            if self.udpBurstSize > 8 {
+                self.udpBurstSize = 8
+                hostLog("[KiriHost] Adaptive UDP pacing stepped down to 8 pkts/burst")
+            } else if self.udpBurstSize > 4 {
                 self.udpBurstSize = 4
-                hostLog("[KiriHost] Adaptive UDP pacing stepped down to 4 pkts/ms")
+                hostLog("[KiriHost] Adaptive UDP pacing stepped down to 4 pkts/burst")
             }
         }
     }
@@ -177,22 +180,29 @@ public final class TransportServer: @unchecked Sendable {
     /// Proactive UDP burst pacing driven by receiver STREAM_FEEDBACK telemetry.
     func applyReceiverFeedback(rttMs: UInt16, lossPermille: UInt16) {
         queue.async {
-            if lossPermille >= 20 || rttMs >= 35 {
+            if lossPermille >= 40 {
                 self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
                 if self.udpBurstSize != 4 {
                     self.udpBurstSize = 4
-                    hostLog("[KiriHost] Feedback UDP pacing stepped down to 4 pkts/ms (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
+                    hostLog("[KiriHost] Feedback UDP pacing stepped down to 4 pkts/burst (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
+                }
+            } else if lossPermille >= 20 || rttMs >= 35 {
+                self.lastPacingDropUs = CaptureEncodePipeline.monotonicMicros()
+                if self.udpBurstSize != 8 {
+                    self.udpBurstSize = 8
+                    hostLog("[KiriHost] Feedback UDP pacing stepped down to 8 pkts/burst (rtt=\(rttMs)ms loss=\(lossPermille)‰)")
                 }
             } else if lossPermille == 0 && rttMs > 0 && rttMs <= 15 {
-                if self.udpBurstSize < 10 {
-                    self.udpBurstSize = 10
-                    hostLog("[KiriHost] Feedback UDP pacing raised to 10 pkts/ms (clean LAN rtt=\(rttMs)ms)")
+                if self.udpBurstSize < 32 {
+                    self.udpBurstSize = 32
+                    hostLog("[KiriHost] Feedback UDP pacing raised to 32 pkts/burst (clean LAN rtt=\(rttMs)ms)")
                 }
             }
         }
     }
 
-    // Adaptive UDP burst pacing: 8 pkts/ms (~72 Mbps) on clean LAN, 4 pkts/ms (~36 Mbps) during WAN loss.
+    // Batched UDP pacing: 32 pkts/burst via udp.batch on LAN (0 sleep for P-frames!),
+    // stepping down to 8 or 4 pkts/burst on WAN/loss.
     private final class Burst: @unchecked Sendable {
         var remaining = 0
         var failed = false
@@ -204,40 +214,43 @@ public final class TransportServer: @unchecked Sendable {
             completion(true)
             return
         }
-        if start == 0, udpBurstSize < 8,
+        if start == 0, udpBurstSize < 32,
            CaptureEncodePipeline.monotonicMicros() &- lastPacingDropUs >= 10_000_000 {
-            udpBurstSize = 8
+            udpBurstSize = 32
         }
         let end = min(start + udpBurstSize, packets.count)
         let burst = Burst()
         burst.remaining = end - start
-        for packet in packets[start..<end] {
-            udp.send(content: packet.encode(), completion: .contentProcessed { error in
-                if let error, !burst.failed {
-                    hostLog("[KiriHost] UDP send failed rev=\(packet.layoutRev) seq=\(packet.frameSeq): \(error)")
-                    burst.failed = true
-                }
-                burst.remaining -= 1
-                guard burst.remaining == 0 else { return }
-                guard self.activeUdpConn === udp, self.generation == generation else {
-                    completion(true)
-                    return
-                }
-                if burst.failed {
-                    self.needsKeyframe = true
-                    completion(false)
-                } else if end == packets.count {
-                    if self.needsKeyframe {
-                        hostLog("[KiriHost] First UDP video sent rev=\(packet.layoutRev) seq=\(packet.frameSeq) packets=\(end)")
-                        self.needsKeyframe = false
+        udp.batch {
+            for packet in packets[start..<end] {
+                udp.send(content: packet.encode(), completion: .contentProcessed { error in
+                    if let error, !burst.failed {
+                        hostLog("[KiriHost] UDP send failed rev=\(packet.layoutRev) seq=\(packet.frameSeq): \(error)")
+                        burst.failed = true
                     }
-                    completion(true)
-                } else {
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(1)) {
-                        self.sendBurst(packets, from: end, over: udp, generation: generation, completion: completion)
+                    burst.remaining -= 1
+                    guard burst.remaining == 0 else { return }
+                    guard self.activeUdpConn === udp, self.generation == generation else {
+                        completion(true)
+                        return
                     }
-                }
-            })
+                    if burst.failed {
+                        self.needsKeyframe = true
+                        completion(false)
+                    } else if end == packets.count {
+                        if self.needsKeyframe {
+                            hostLog("[KiriHost] First UDP video sent rev=\(packet.layoutRev) seq=\(packet.frameSeq) packets=\(end)")
+                            self.needsKeyframe = false
+                        }
+                        completion(true)
+                    } else {
+                        let paceUs = self.udpBurstSize >= 32 ? 500 : 1000
+                        self.queue.asyncAfter(deadline: .now() + .microseconds(paceUs)) {
+                            self.sendBurst(packets, from: end, over: udp, generation: generation, completion: completion)
+                        }
+                    }
+                })
+            }
         }
     }
 
